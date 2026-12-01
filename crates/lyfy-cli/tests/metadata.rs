@@ -144,3 +144,184 @@ fn hardlinks_outside_a_capture_scope_are_diagnosed_instead_of_flattened() {
     assert!(!f.data.join("hosts/laptop/HEAD").exists());
 }
 
+#[test]
+fn unsupported_destination_metadata_blocks_all_target_writes() {
+    let f = Fixture::new();
+    let archive = f.temp.path().join("export.lyfy");
+    f.ok(&["save", "--export_file", archive.to_str().unwrap()]);
+    let bytes = fs::read(&archive).unwrap();
+    let length = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+    let mut manifest: serde_json::Value = serde_json::from_slice(&bytes[16..16 + length]).unwrap();
+    manifest["tree"]["home/.config/app.conf"]["attributes"] =
+        serde_json::json!({"unsupported.example":[65,66,67]});
+    let modified = serde_json::to_vec(&manifest).unwrap();
+    let mut output = bytes[..8].to_vec();
+    output.extend((modified.len() as u64).to_le_bytes());
+    output.extend(modified);
+    output.extend(&bytes[16 + length..]);
+    fs::write(&archive, output).unwrap();
+    f.write("etc/example.conf", "keep system\n");
+    f.write("home/test/.config/app.conf", "keep home\n");
+    let plan = f.ok(&[
+        "apply",
+        "--import_file",
+        archive.to_str().unwrap(),
+        "--overwrite",
+        "true",
+    ]);
+    let change = plan["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["key"] == "home/.config/app.conf")
+        .unwrap();
+    assert_eq!(
+        change["after"]["attributes"]["unsupported.example"],
+        serde_json::json!({"bytes":3,"value":"omitted"})
+    );
+    let result = f.run(&[
+        "apply",
+        "--import_file",
+        archive.to_str().unwrap(),
+        "--overwrite",
+        "true",
+        "--write",
+    ]);
+    assert_eq!(result.status.code(), Some(2));
+    assert_eq!(f.read("etc/example.conf"), "keep system\n");
+    assert_eq!(f.read("home/test/.config/app.conf"), "keep home\n");
+    for parent in ["etc", "home/test/.config"] {
+        assert!(fs::read_dir(f.root.join(parent)).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(b".lyfy-check-")
+        }));
+    }
+}
+
+#[test]
+fn explicit_owners_matching_the_destination_home_are_canonical_noops() {
+    use std::os::unix::fs::MetadataExt;
+    let f = Fixture::new();
+    let archive = f.temp.path().join("ownership.lyfy");
+    f.ok(&["save", "--export_file", archive.to_str().unwrap()]);
+    let target = f.root.join("home/test/.config/app.conf");
+    let metadata = fs::metadata(&target).unwrap();
+    let bytes = fs::read(&archive).unwrap();
+    let length = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+    let mut manifest: serde_json::Value = serde_json::from_slice(&bytes[16..16 + length]).unwrap();
+    manifest["tree"]["home/.config/app.conf"]["owner"] =
+        serde_json::json!([metadata.uid(), metadata.gid()]);
+    let encoded = serde_json::to_vec(&manifest).unwrap();
+    let mut output = bytes[..8].to_vec();
+    output.extend((encoded.len() as u64).to_le_bytes());
+    output.extend(encoded);
+    output.extend(&bytes[16 + length..]);
+    fs::write(&archive, output).unwrap();
+    for _ in 0..2 {
+        let applied = f.ok(&[
+            "apply",
+            "--import_file",
+            archive.to_str().unwrap(),
+            "--write",
+            "--elevate=never",
+        ]);
+        assert!(applied["changes"].as_array().unwrap().is_empty());
+    }
+    assert_eq!(
+        fs::metadata(target).unwrap().modified().unwrap(),
+        metadata.modified().unwrap()
+    );
+}
+
+#[test]
+fn hardlinks_across_home_and_system_namespaces_keep_one_ownership_model() {
+    use std::os::unix::fs::MetadataExt;
+    let f = Fixture::new();
+    let system = f.root.join("etc/example.conf");
+    let home = f.root.join("home/test/.config/shared");
+    fs::hard_link(&system, &home).unwrap();
+    f.ok(&["save"]);
+    assert!(
+        f.ok(&["apply", "--write"])["changes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    fs::remove_file(&system).unwrap();
+    f.ok(&[
+        "apply",
+        "--selected_paths",
+        "/etc/example.conf",
+        "--overwrite",
+        "true",
+        "--write",
+    ]);
+    assert_eq!(
+        fs::metadata(&system).unwrap().ino(),
+        fs::metadata(&home).unwrap().ino()
+    );
+    fs::remove_file(&home).unwrap();
+    f.write("etc/example.conf", "changed\n");
+    f.ok(&["apply", "--overwrite", "true", "--write"]);
+    assert_eq!(fs::read_to_string(&home).unwrap(), "common\n");
+    assert_eq!(
+        fs::metadata(&system).unwrap().ino(),
+        fs::metadata(&home).unwrap().ino()
+    );
+    assert_eq!(f.ok(&["save"])["created"], false);
+}
+
+#[test]
+fn regular_files_and_symlinks_retain_nanosecond_mtime() {
+    use std::os::unix::fs::MetadataExt;
+    let f = Fixture::new();
+    let path = f.root.join("etc/example.conf");
+    let link = f.root.join("etc/fixture-link");
+    std::os::unix::fs::symlink("example.conf", &link).unwrap();
+    fn set(path: &std::path::Path, seconds: i64, nanoseconds: i64) {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let times = [
+            libc::timespec {
+                tv_sec: 0,
+                tv_nsec: libc::UTIME_OMIT,
+            },
+            libc::timespec {
+                tv_sec: seconds,
+                tv_nsec: nanoseconds,
+            },
+        ];
+        // SAFETY: test paths and times remain valid; never follow the symlink.
+        assert_eq!(
+            unsafe {
+                libc::utimensat(
+                    libc::AT_FDCWD,
+                    path.as_ptr(),
+                    times.as_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            },
+            0
+        );
+    }
+    set(&path, 1_600_000_000, 123_456_789);
+    set(&link, 1_600_000_001, 987_654_321);
+    f.ok(&["save"]);
+    f.write("etc/example.conf", "changed\n");
+    set(&link, 1_700_000_001, 111_111_111);
+    f.ok(&["apply", "--overwrite", "true", "--write"]);
+    let file = fs::metadata(&path).unwrap();
+    let symlink = fs::symlink_metadata(&link).unwrap();
+    assert_eq!(
+        (file.mtime(), file.mtime_nsec()),
+        (1_600_000_000, 123_456_789)
+    );
+    assert_eq!(
+        (symlink.mtime(), symlink.mtime_nsec()),
+        (1_600_000_001, 987_654_321)
+    );
+    assert_eq!(f.ok(&["save"])["created"], false);
+}
