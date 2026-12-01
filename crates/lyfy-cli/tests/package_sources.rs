@@ -187,3 +187,140 @@ fn pinned_aur_recipe_and_auxiliary_inputs_are_copied_without_evaluation() {
     assert!(f.read("etc/example.conf").contains("common"));
 }
 
+#[test]
+fn custom_repository_candidates_do_not_claim_an_ambiguous_origin() {
+    let f = Fixture::new();
+    installed(&f);
+    let package = archive(&f);
+    let bytes = fs::read(package).unwrap();
+    let staging = f.temp.path().join("sync-fixture");
+    fs::create_dir_all(staging.join("demo-1-1")).unwrap();
+    fs::write(staging.join("demo-1-1/desc"), format!("%NAME%\ndemo\n\n%VERSION%\n1-1\n\n%FILENAME%\ndemo.pkg.tar\n\n%ARCH%\nx86_64\n\n%SHA256SUM%\n{}\n\n%CSIZE%\n{}\n\n", hash(&bytes), bytes.len())).unwrap();
+    let sync = f.root.join("var/lib/pacman/sync");
+    fs::create_dir_all(&sync).unwrap();
+    assert!(
+        Command::new("/usr/bin/bsdtar")
+            .arg("-cf")
+            .arg(sync.join("custom.db"))
+            .arg("-C")
+            .arg(staging)
+            .arg("demo-1-1")
+            .status()
+            .unwrap()
+            .success()
+    );
+    f.write("etc/pacman.conf", "[options]\nArchitecture = x86_64\nSigLevel = Required\n[custom]\nServer = https://repo.example.invalid/$repo/$arch\n");
+    f.ok(&["save", "--check_packages", "true"]);
+    assert_eq!(
+        f.snapshot("laptop")["packages"][0]["origin"]["source"]["repository"],
+        "custom"
+    );
+    assert!(!f.data.join("objects").join(hash(&bytes)).exists());
+    fs::copy(sync.join("custom.db"), sync.join("other.db")).unwrap();
+    f.write("etc/pacman.conf", "[options]\n[custom]\nServer = https://repo.example.invalid/\n[other]\nServer = https://other.example.invalid/\n");
+    f.ok(&["save", "--check_packages", "true"]);
+    assert!(f.snapshot("laptop")["packages"][0].get("origin").is_none());
+}
+
+#[test]
+fn protected_files_cannot_enter_recipe_assets() {
+    let f = Fixture::new();
+    installed(&f);
+    let recipe = f.temp.path().join("recipe");
+    fs::create_dir(&recipe).unwrap();
+    fs::write(recipe.join("PKGBUILD"), "pkgname=demo\n").unwrap();
+    let protected = recipe.join("connection-material");
+    fs::write(&protected, "synthetic protected input\n").unwrap();
+    let sources = json!([{"package":"demo","kind":"local_recipe","path":recipe}]).to_string();
+    let result = f.run(&[
+        "save",
+        "--check_packages",
+        "true",
+        "--package_sources",
+        &sources,
+        "--protected_paths",
+        protected.to_str().unwrap(),
+    ]);
+    assert_eq!(result.status.code(), Some(2));
+    assert!(!f.data.join("hosts/laptop/HEAD").exists());
+}
+
+#[test]
+fn current_repository_policy_keeps_explicit_archives_and_recipes_pinned() {
+    for kind in ["archive", "local_recipe"] {
+        let f = Fixture::new();
+        installed(&f);
+        let path = if kind == "archive" {
+            archive(&f)
+        } else {
+            let path = f.temp.path().join("recipe");
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("PKGBUILD"), "pkgname=demo\npkgver=1\npkgrel=1\n").unwrap();
+            path
+        };
+        let staging = f.temp.path().join("sync");
+        fs::create_dir_all(staging.join("demo-1-1")).unwrap();
+        fs::write(
+            staging.join("demo-1-1/desc"),
+            "%NAME%\ndemo\n\n%VERSION%\n1-1\n\n",
+        )
+        .unwrap();
+        let sync = f.root.join("var/lib/pacman/sync");
+        fs::create_dir_all(&sync).unwrap();
+        assert!(
+            Command::new("/usr/bin/bsdtar")
+                .arg("-cf")
+                .arg(sync.join("custom.db"))
+                .arg("-C")
+                .arg(staging)
+                .arg("demo-1-1")
+                .status()
+                .unwrap()
+                .success()
+        );
+        f.write("etc/pacman.conf", "[options]\n[custom]\n");
+        let sources = json!([{"package":"demo","kind":kind,"path":path,"retain":true}]).to_string();
+        f.ok(&[
+            "save",
+            "--check_packages",
+            "true",
+            "--package_sources",
+            &sources,
+        ]);
+        assert_eq!(f.snapshot("laptop")["packages"][0]["source"], "native");
+        let old = f.root.join("var/lib/pacman/local/demo-1-1");
+        let desc = fs::read_to_string(old.join("desc"))
+            .unwrap()
+            .replace("1-1", "2-1");
+        fs::write(old.join("desc"), desc).unwrap();
+        fs::rename(old, f.root.join("var/lib/pacman/local/demo-2-1")).unwrap();
+        let plan = f.ok(&[
+            "apply",
+            "--check_packages",
+            "true",
+            "--install_packages",
+            "true",
+            "--package_version_policy",
+            "current",
+            "--elevate=never",
+        ]);
+        assert_eq!(plan["packages"]["actions"][0]["kind"], "change_version");
+        assert_eq!(plan["packages"]["actions"][0]["artifact"], true);
+        assert_eq!(plan["packages"]["actions"][0]["before_version"], "2-1");
+        let ids = json!([{"collection":"default","host":"laptop","subject":{"kind":"package","name":"demo"}}]).to_string();
+        let remove = f.ok(&[
+            "apply",
+            "--check_packages",
+            "true",
+            "--install_packages",
+            "true",
+            "--remove_packages",
+            "demo",
+            "--selected_resources",
+            &ids,
+            "--elevate=never",
+        ]);
+        assert_eq!(remove["packages"]["actions"][0]["kind"], "remove");
+        assert_eq!(remove["packages"]["actions"].as_array().unwrap().len(), 1);
+    }
+}
