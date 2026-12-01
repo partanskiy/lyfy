@@ -73,19 +73,20 @@ impl Lint {
             } => {
                 let complete = status == CheckStatus::Complete;
                 let result = if complete { "done" } else { "incomplete" };
-                if let (Some(terminal), Some(bar)) = (&self.terminal, self.active.take()) {
+                if let Some(bar) = self.active.take() {
                     bar.finish_and_clear();
                     let style = if complete {
                         console::Style::new().green()
                     } else {
                         console::Style::new().yellow()
                     };
-                    let _ = terminal.println(format!(
+                    let _ = writeln!(
+                        io::stderr().lock(),
                         "  {}  {} ({:.1}s)",
                         style.for_stderr().apply_to(format_args!("{result:>10}")),
                         id.name(),
                         elapsed.as_secs_f64()
-                    ));
+                    );
                 } else if self.plain {
                     let _ = writeln!(
                         io::stderr().lock(),
