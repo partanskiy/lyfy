@@ -239,3 +239,167 @@ impl Node {
     }
 }
 
+pub fn validate_schema(schema: u32, tree: &Tree) -> Result<()> {
+    ensure!(
+        schema == SNAPSHOT_SCHEMA,
+        "unsupported snapshot schema; only the current format is supported"
+    );
+    for (key, node) in tree {
+        node.validate()?;
+        if key == "home/" || key == "system/" {
+            ensure!(node.directory(), "namespace root must be a directory");
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_tree(tree: &Tree) -> Result<()> {
+    for (key, node) in tree {
+        node.validate()?;
+        if key == "home/" || key == "system/" {
+            ensure!(node.directory(), "namespace root must be a directory");
+        }
+        for path in parent_keys(key) {
+            ensure!(
+                !tree.get(path).is_some_and(|node| !node.directory()),
+                "state has a non-directory parent"
+            );
+        }
+        if let Some(target) = &node.hardlink {
+            let primary = tree
+                .get(target)
+                .ok_or_else(|| anyhow::anyhow!("hardlink target missing from scope"))?;
+            ensure!(
+                target < key
+                    && primary.hardlink.is_none()
+                    && node.content == primary.content
+                    && node.mode == primary.mode
+                    && node.owner == primary.owner
+                    && node.attributes == primary.attributes,
+                "inconsistent or cyclic hardlink declaration"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn parent_keys(key: &str) -> Vec<&str> {
+    let Some((namespace, relative)) = key.split_once('/') else {
+        return vec![];
+    };
+    if relative.is_empty() {
+        return vec![];
+    }
+    let mut result = vec![];
+    let mut parent = key.rsplit_once('/').map(|(p, _)| p);
+    while let Some(path) = parent.filter(|p| p.contains('/')) {
+        result.push(path);
+        parent = path.rsplit_once('/').map(|(p, _)| p);
+    }
+    result.push(&key[..namespace.len() + 1]);
+    result
+}
+
+pub fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reference {
+    pub host: String,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Snapshot {
+    pub schema: u32,
+    pub system: String,
+    pub host: String,
+    pub created_ns: u128,
+    pub base: Option<Reference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed: Option<crate::domain::common_state::Observations>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_state: Option<crate::domain::system_state::SystemState>,
+    // None is an explicit deletion relative to the pinned base.
+    pub changes: BTreeMap<String, Option<Node>>,
+    pub packages: Option<Vec<crate::domain::packages::Package>>,
+    #[serde(
+        default = "inventory_default",
+        skip_serializing_if = "inventory_complete"
+    )]
+    pub package_inventory: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<crate::domain::results::CaptureDiagnostic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replica_source: Option<ReplicaSource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicaSource {
+    pub backend: String,
+    pub mount: String,
+    pub host: String,
+    pub snapshot: String,
+}
+
+impl Snapshot {
+    pub fn validate_encoding(&self) -> Result<()> {
+        if let Some(system) = &self.system_state {
+            system.validate()?;
+        }
+        if let Some(observed) = &self.observed {
+            ensure!(
+                observed
+                    .files
+                    .values()
+                    .chain(observed.packages.values())
+                    .chain(observed.system.values())
+                    .all(|h| crate::domain::config::is_digest(h)),
+                "invalid observation fingerprint"
+            );
+            for (key, time) in &observed.mtimes {
+                ensure!(
+                    observed.files.contains_key(key) && time.nanoseconds < 1_000_000_000,
+                    "invalid observed mtime"
+                );
+                crate::domain::resources::ResourceSubject::Path { key: key.clone() }.validate()?;
+            }
+        }
+        let tree = self
+            .changes
+            .iter()
+            .filter_map(|(k, n)| n.clone().map(|n| (k.clone(), n)))
+            .collect();
+        validate_schema(self.schema, &tree)?;
+        crate::domain::acquisition::content::validate(
+            self.schema,
+            false,
+            &tree,
+            self.packages.as_deref(),
+        )
+    }
+    pub fn same_state(&self, other: &Self) -> bool {
+        self.schema == other.schema
+            && self.system == other.system
+            && self.host == other.host
+            && self.base == other.base
+            && self.observed == other.observed
+            && self.system_state == other.system_state
+            && self.changes == other.changes
+            && self.packages == other.packages
+            && self.package_inventory == other.package_inventory
+            && self.diagnostics == other.diagnostics
+            && self.replica_source == other.replica_source
+    }
+}
+
+fn inventory_default() -> bool {
+    true
+}
+fn inventory_complete(value: &bool) -> bool {
+    *value
+}
