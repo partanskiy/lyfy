@@ -159,3 +159,164 @@ Other findings require manual review.
 .TP
 .BR \-\-elevate [=auto|never|required]
 Choose the sudo policy for lint, save or apply.
+The default auto policy requests authentication only when stdin and stderr
+are terminals and root is /.
+Never disables the request; required always requests it for a non-root user.
+An omitted value means required. A value must follow an equals sign.
+Sudo must be installed and authorize the operation; it owns the password prompt.
+Refusal or failure stops that launch.
+This launch policy has no configuration key or environment equivalent.
+For save, only protected capture runs elevated. The original caller validates
+a private channel and publishes using their own storage credentials.
+For apply, the caller prepares selected verified archives and root executes
+against disposable sources with trusted journals below /var/lib/lyfy/apply.
+Root never publishes into caller repositories. User-only apply stays
+unprivileged when ownership, groups and metadata permit.
+Before writes all scopes must pass planning and destination metadata checks.
+The write preflight uses private empty temporary objects on the destination FS.
+Identity mappings resolve numeric ownership and named ACL entries to existing
+target users/groups. Missing identities block writes.
+.TP
+.B \-\-dry_run
+Preview save without repository/state/remote/export writes.
+The alias \-\-dry-run is also accepted.
+If already root, lint runs directly.
+.TP
+.BI \-\-config_file " path"
+Use this required TOML file instead of XDG configuration lookup.
+The environment equivalent is
+.BR LYFY_CONFIG_FILE .
+This selector cannot be specified inside the configuration file itself.
+.TP
+.BI \-\-format " text|json|toml|yaml|markdown|sarif"
+Select report format. Markdown and SARIF are lint-only.
+Interactive package execution requires text display.
+.TP
+.BI \-\-output_file " path"
+Save a lint report to a new private file with mode 0600.
+The parent directory must exist. Publication is atomic and never replaces an
+existing file, directory or symlink. A value of - selects stdout.
+With a file destination stdout is empty; stderr confirms the saved report.
+.TP
+.BI \-\-progress " auto|plain|never"
+Select lint progress, default auto.
+Auto uses an updating display for terminal stderr unless TERM is unset or dumb;
+otherwise it uses plain messages. Never hides scan feedback.
+NO_COLOR disables colors. Progress never enters the report.
+.TP
+.BI \-\-disabled_rules " rule,rule"
+Replace the list of excluded rule IDs. Unknown IDs are errors.
+.TP
+.BI \-\-fail_on " info|warning|error"
+Set the minimum finding severity that fails a complete scan.
+The default is warning. Lower-severity findings remain visible.
+.TP
+.B \-\-write
+Grant execution permission for apply or fmt.
+This permission has no configuration key or environment equivalent.
+.TP
+.B \-h, \-\-help
+Show command-line help.
+.TP
+.B \-V, \-\-version
+Show the executable version.
+.PP
+All configuration settings documented in
+.BR lyfy.conf (5)
+also accept the corresponding
+.B \-\-snake_case
+global option.
+Booleans require an explicit true or false value.
+Comma-separated list overrides replace the lower-priority list.
+.PP
+check_system and system_resources describe required public identities,
+persistent services, SQLite exports, generated state and explicit exclusions.
+install_identities, restore_services and regenerate are separate false-by-default
+permissions. Sensitive SQLite exports require encrypted storage. ldconfig
+regeneration requires Landlock ABI >= 3. No provider accepts arbitrary hooks.
+.SH EXAMPLES
+.nf
+lyfy lint
+lyfy lint \-\-elevate=never
+lyfy lint \-\-elevate
+lyfy lint \-\-format sarif \-\-output_file laptop.sarif
+lyfy lint \-\-format json \-\-progress never
+lyfy save \-\-host common
+lyfy save \-\-host laptop \-\-base_host common
+lyfy apply \-\-host laptop
+lyfy apply \-\-host laptop \-\-write
+lyfy apply \-\-selected_paths ~/Pictures/Album
+lyfy save \-\-selected_mounts pictures \-\-dry_run
+lyfy fmt
+.fi
+.PP
+Review the plan before selecting overwrite, prune or package restoration.
+.SH FILES
+.TP
+.I $XDG_CONFIG_HOME/lyfy/config.toml
+User configuration, defaulting to
+.IR ~/.config/lyfy/config.toml .
+.TP
+.I $XDG_CONFIG_DIRS/lyfy/config.toml
+System configuration locations searched after the user's file.
+The default directory is
+.IR /etc/xdg .
+The first readable configuration file wins as a whole.
+.TP
+.I $XDG_DATA_HOME/lyfy
+Default state repository, falling back to
+.IR ~/.local/share/lyfy .
+.TP
+.I $XDG_STATE_HOME/lyfy
+Receipts, locks and transaction journals, falling back to
+.IR ~/.local/state/lyfy .
+.SH EXIT STATUS
+.TP
+.B 0
+The requested operation succeeded.
+An apply preview with planned changes and no conflicts succeeds.
+.TP
+.B 1
+A complete scan has outstanding findings at or above fail_on, or conflicts
+or pending fmt fixes remain.
+.TP
+.B 2
+Coverage is incomplete, or an operational, configuration or report export
+error prevented completion.
+.SH LIMITATIONS
+External tool queries have a 120-second time limit.
+Timeouts remain explicit incomplete checks.
+Native package checks stream file contents with bounded memory and report
+package progress; full SHA-256 inspection can take several minutes.
+UID/GID checks in a user namespace with shifted or incomplete identity mappings
+are reported as incomplete rather than as changed system ownership.
+.PP
+Individual file replacements are atomic; a multi-file operation is not one
+atomic filesystem transaction.
+Failures leave original file objects and a recovery journal in
+.IR state_dir/transactions/ .
+Automatic rollback, crash resume and disk/bootloader preparation are not
+implemented. Explicit retained AUR/local recipes can be built unprivileged
+with build_packages permission and pacman-managed build requirements.
+Full source/toolchain/signature recovery closure remains separately verified.
+.PP
+Capture reports unsupported sockets/devices, symlink attributes and non-UTF-8
+names. Strict capture blocks publication on any error. Explicit capture_errors
+skip records incomplete state and returns 2; apply refuses incomplete snapshots.
+Symbolic links are recorded without following their targets.
+Active identity/credential files are always excluded from capture.
+Target writes refuse symlink parents.
+Stop concurrent edits and package transactions while capturing or applying
+state; lyfy does not freeze the filesystem. Publication is independent per
+scope, with private confirmation records under state_dir/saves.
+Directory mtime, access/change/birth times and inode numbers are not recovery
+properties. Passwords, key material and connection credentials need a separate
+bootstrap. Persistent service links do not imply runtime activation or bootability.
+Current snapshot/archive schemas are 9/7; previous formats are unsupported.
+.SH SEE ALSO
+.BR lyfy.conf (5),
+.BR pacman (8),
+.BR bootctl (1),
+.BR systemctl (1),
+.BR sudo (8),
+.BR git (1)
