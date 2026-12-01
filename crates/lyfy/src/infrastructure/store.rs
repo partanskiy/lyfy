@@ -95,3 +95,243 @@ pub struct Store {
     pub temporary: Option<tempfile::TempDir>,
 }
 
+pub struct RepositoryLock {
+    _local: Lock,
+    pub remote: Option<crate::infrastructure::s3_lease::Lease>,
+    pub disk: Option<crate::infrastructure::yandex::Lease>,
+}
+impl Store {
+    pub fn ephemeral() -> Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        let temporary = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let mut store = Self::new(temporary.path().to_path_buf());
+        store.temporary = Some(temporary);
+        Ok(store)
+    }
+    pub fn begin(&self) {
+        if let Some(git) = &self.git {
+            git.begin();
+        }
+    }
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            git: None,
+            age: None,
+            remote: None,
+            disk: None,
+            temporary: None,
+            history: Default::default(),
+            retain: 0,
+        }
+    }
+    pub fn configured(config: &Config) -> Self {
+        let git = (config.storage_format == "git").then(|| {
+            crate::infrastructure::git::Repository::new(
+                config.data_dir.clone(),
+                config.max_file_bytes,
+            )
+        });
+        Self {
+            path: config.data_dir.clone(),
+            git,
+            age: None,
+            remote: None,
+            disk: None,
+            temporary: None,
+            history: Default::default(),
+            retain: 0,
+        }
+    }
+    pub fn lock(&self) -> Result<RepositoryLock> {
+        let local = if let Some(git) = &self.git {
+            git.lock()
+        } else {
+            Lock::acquire(&self.path)
+        }?;
+        Ok(RepositoryLock {
+            _local: local,
+            remote: None,
+            disk: None,
+        })
+    }
+    pub fn capture_lock(&self) -> Result<RepositoryLock> {
+        let mut guard = self.lock()?;
+        guard.remote = self
+            .remote
+            .as_ref()
+            .map(|remote| remote.lease())
+            .transpose()?;
+        guard.disk = self
+            .disk
+            .as_ref()
+            .map(|remote| remote.lease())
+            .transpose()?;
+        if let Some(age) = &self.age {
+            age.validate()?;
+        }
+        self.check_encoding(true)?;
+        Ok(guard)
+    }
+    pub fn has_head(&self, host: &str) -> Result<bool> {
+        self.check_encoding(false)?;
+        if let Some(git) = &self.git {
+            return git.has_head(host);
+        }
+        self.payload_exists(&self.host_dir(host)?.join("HEAD"))
+    }
+    pub fn host_dir(&self, host: &str) -> Result<PathBuf> {
+        identifier(host)?;
+        Ok(self.path.join("hosts").join(host))
+    }
+    pub fn head(&self, host: &str) -> Result<String> {
+        if let Some(git) = &self.git {
+            return git.head(host);
+        }
+        let path = self.host_dir(host)?.join("HEAD");
+        let mut bytes = vec![];
+        use std::io::Read;
+        self.read_payload(&path)?
+            .take(129)
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("no saved snapshot for host {host}"))?;
+        let id = String::from_utf8(bytes)?.trim().to_owned();
+        ensure!(is_digest(&id), "invalid snapshot HEAD");
+        Ok(id)
+    }
+    pub fn object_file(&self, hash: &str) -> Result<File> {
+        if let Some(git) = &self.git {
+            return git.object_file(hash);
+        }
+        ensure!(is_digest(hash), "invalid object hash");
+        let mut file = self.read_payload(&self.path.join("objects").join(hash))?;
+        ensure!(hash_file(&mut file, 0)? == hash, "corrupt object: {hash}");
+        Ok(file)
+    }
+    pub fn put_file(&self, hash: &str, file: &mut File) -> Result<()> {
+        if let Some(git) = &self.git {
+            return git.put_file(hash, file);
+        }
+        ensure!(is_digest(hash), "invalid object hash");
+        let path = self.path.join("objects").join(hash);
+        if self.payload_exists(&path)? {
+            self.object_file(hash)?;
+        } else {
+            self.write_payload(&path, file)?;
+            let verified = if self.age.is_some() {
+                hash_file(file, 0)?
+            } else {
+                hash_file(&mut self.read_payload(&path)?, 0)?
+            };
+            if verified != hash {
+                self.remove_payload(&path)?;
+                anyhow::bail!("file changed during object capture");
+            }
+        }
+        Ok(())
+    }
+    pub fn save(&self, snapshot: &Snapshot) -> Result<String> {
+        if let Some(git) = &self.git {
+            return git.save(snapshot);
+        }
+        if self.has_head(&snapshot.host)? {
+            let id = self.head(&snapshot.host)?;
+            if self.load(&snapshot.host, &id)?.same_state(snapshot) {
+                return Ok(id);
+            }
+        }
+        let bytes = serde_json::to_vec_pretty(snapshot)?;
+        let id = digest(&bytes);
+        let host = self.host_dir(&snapshot.host)?;
+        self.write_payload_bytes(&host.join("snapshots").join(format!("{id}.json")), &bytes)?;
+        self.write_payload_bytes(&host.join("HEAD"), id.as_bytes())?;
+        Ok(id)
+    }
+    pub fn load(&self, host: &str, id: &str) -> Result<Snapshot> {
+        if let Some(git) = &self.git {
+            return git.load(host, id);
+        }
+        ensure!(is_digest(id), "invalid snapshot id");
+        let path = self
+            .host_dir(host)?
+            .join("snapshots")
+            .join(format!("{id}.json"));
+        let mut file = self.read_payload(&path)?;
+        ensure!(
+            hash_file(&mut file, 64 * 1024 * 1024)? == id,
+            "corrupt snapshot manifest"
+        );
+        let snapshot: Snapshot = serde_json::from_reader(file)?;
+        ensure!(
+            snapshot.schema == crate::domain::state::SNAPSHOT_SCHEMA
+                && snapshot.system == "arch"
+                && snapshot.host == host,
+            "unsupported or mismatched snapshot"
+        );
+        for node in snapshot.changes.values().flatten() {
+            node.validate()?;
+        }
+        crate::domain::state::validate_schema(
+            snapshot.schema,
+            &snapshot
+                .changes
+                .iter()
+                .filter_map(|(k, n)| n.clone().map(|n| (k.clone(), n)))
+                .collect(),
+        )?;
+        snapshot.validate_encoding()?;
+        Ok(snapshot)
+    }
+    pub fn effective(&self, host: &str, id: &str) -> Result<(Snapshot, Tree)> {
+        let result = self.resolve(host, id, 0)?;
+        crate::domain::state::validate_tree(&result.1)?;
+        Ok(result)
+    }
+    pub fn tombstones(&self, host: &str, id: &str) -> Result<std::collections::BTreeSet<String>> {
+        self.deleted(host, id, 0)
+    }
+    fn deleted(
+        &self,
+        host: &str,
+        id: &str,
+        depth: usize,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        ensure!(depth < 32, "base chain exceeds 32 snapshots");
+        let snapshot = self.load(host, id)?;
+        let mut deleted = if let Some(base) = snapshot.base {
+            self.deleted(&base.host, &base.id, depth + 1)?
+        } else {
+            Default::default()
+        };
+        for (key, node) in snapshot.changes {
+            if node.is_none() {
+                deleted.insert(key);
+            } else {
+                deleted.remove(&key);
+            }
+        }
+        Ok(deleted)
+    }
+    fn resolve(&self, host: &str, id: &str, depth: usize) -> Result<(Snapshot, Tree)> {
+        ensure!(depth < 32, "base chain exceeds 32 snapshots");
+        let snapshot = self.load(host, id)?;
+        let mut tree = if let Some(base) = &snapshot.base {
+            self.resolve(&base.host, &base.id, depth + 1)?.1
+        } else {
+            Tree::new()
+        };
+        for (key, node) in &snapshot.changes {
+            if let Some(node) = node {
+                tree.insert(key.clone(), node.clone());
+            } else {
+                tree.remove(key);
+            }
+        }
+        Ok((snapshot, tree))
+    }
+}
+
+#[cfg(test)]
+mod locks_test;
