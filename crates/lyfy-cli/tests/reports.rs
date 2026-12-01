@@ -275,6 +275,11 @@ fn terminal_progress_keeps_completed_checks_and_json_separate() {
             "done  Arch identity"
         };
         assert_eq!(feedback.matches(completed).count(), 1);
+        assert!(
+            feedback
+                .lines()
+                .any(|line| line.contains(completed) && line.ends_with("s)"))
+        );
     }
 }
 
