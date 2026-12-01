@@ -292,6 +292,7 @@ fn capture_count_is_visible_in_a_narrow_terminal() {
         serde_json::from_slice::<Value>(&output.stdout).unwrap()["dry_run"],
         true
     );
+    assert!(feedback.contains("capturing"), "{feedback:?}");
     assert!(feedback.contains(" entries"), "{feedback:?}");
 }
 
