@@ -1,5 +1,24 @@
+use console::Style;
 use lyfy::{Report, Severity};
-use std::fmt::Write;
+use std::{fmt::Write, io::IsTerminal};
+
+pub fn terminal_color(stream: &impl IsTerminal) -> bool {
+    stream.is_terminal()
+        && std::env::var_os("NO_COLOR").is_none()
+        && std::env::var("TERM").is_ok_and(|term| term != "dumb")
+}
+
+fn heading(color: bool) -> Style {
+    Style::new().bold().cyan().force_styling(color)
+}
+
+fn title(command: &str, status: &str, tone: Style, color: bool) -> String {
+    format!(
+        "{}: {}",
+        heading(color).apply_to(command),
+        tone.bold().force_styling(color).apply_to(status),
+    )
+}
 
 pub fn data(data: &lyfy::Data) -> serde_json::Result<serde_json::Value> {
     fn redact(value: &mut serde_json::Value) {
@@ -26,21 +45,12 @@ pub fn data(data: &lyfy::Data) -> serde_json::Result<serde_json::Value> {
 
 pub fn text(report: &Report, color: bool) -> String {
     let mut out = String::new();
-    let status = match report.exit_code() {
-        0 => "passed",
-        1 => "needs attention",
-        _ => "incomplete scan",
+    let (status, tone) = match report.exit_code() {
+        0 => ("passed", Style::new().green()),
+        1 => ("needs attention", Style::new().yellow()),
+        _ => ("incomplete scan", Style::new().red()),
     };
-    let title = format!("lyfy lint: {status}");
-    let _ = writeln!(
-        out,
-        "{}",
-        console::Style::new()
-            .bold()
-            .for_stdout()
-            .force_styling(color)
-            .apply_to(title)
-    );
+    let _ = writeln!(out, "{}", title("lyfy lint", status, tone, color));
     let _ = writeln!(
         out,
         "Host: {}  Target: {}",
@@ -120,10 +130,12 @@ pub fn text(report: &Report, color: bool) -> String {
             );
         }
     }
+    let incomplete = Style::new().bold().yellow().force_styling(color);
     for diagnostic in &report.diagnostics {
         let _ = writeln!(
             out,
-            "INCOMPLETE [{}]: {}",
+            "{} [{}]: {}",
+            incomplete.apply_to("INCOMPLETE"),
             diagnostic.check.name(),
             safe(&diagnostic.detail)
         );
@@ -132,7 +144,11 @@ pub fn text(report: &Report, color: bool) -> String {
         }
     }
     if !report.skipped.is_empty() {
-        let _ = writeln!(out, "\nSkipped or blocked checks:");
+        let _ = writeln!(
+            out,
+            "\n{}",
+            heading(color).apply_to("Skipped or blocked checks:")
+        );
         for reason in &report.skipped {
             let _ = writeln!(out, "  - {}", safe(reason));
         }
@@ -171,19 +187,26 @@ pub fn safe(text: &str) -> String {
         .collect()
 }
 
-pub fn save(result: &lyfy::Saved) -> String {
-    let status = if !result.complete && !result.created {
-        "incomplete capture; no snapshot published"
+pub fn save(result: &lyfy::Saved, color: bool) -> String {
+    let (status, tone) = if !result.complete && !result.created {
+        (
+            "incomplete capture; no snapshot published",
+            Style::new().red(),
+        )
     } else if !result.complete {
-        "saved with diagnostics"
+        ("saved with diagnostics", Style::new().yellow())
     } else if result.dry_run {
-        "preview"
+        ("preview", Style::new().cyan())
     } else if result.created {
-        "saved"
+        ("saved", Style::new().green())
     } else {
-        "unchanged"
+        ("unchanged", Style::new())
     };
-    let mut out = format!("lyfy save: {status}\nHost: {}\n", safe(&result.host));
+    let mut out = format!(
+        "{}\nHost: {}\n",
+        title("lyfy save", status, tone, color),
+        safe(&result.host)
+    );
     if let Some(snapshot) = &result.snapshot {
         let label = if result.dry_run {
             "Previous snapshot"
@@ -198,21 +221,27 @@ pub fn save(result: &lyfy::Saved) -> String {
         result.entries, result.added, result.modified, result.deletions
     );
     for file in &result.files {
-        let mark = match file.kind {
-            lyfy::SaveChangeKind::Added => '+',
-            lyfy::SaveChangeKind::Modified => '~',
-            lyfy::SaveChangeKind::Deleted => '-',
+        let (mark, tone) = match file.kind {
+            lyfy::SaveChangeKind::Added => ('+', Style::new().green()),
+            lyfy::SaveChangeKind::Modified => ('~', Style::new().yellow()),
+            lyfy::SaveChangeKind::Deleted => ('-', Style::new().red()),
         };
         let fields = if file.fields.is_empty() {
             String::new()
         } else {
             format!(" ({})", file.fields.join(", "))
         };
-        let _ = writeln!(out, "{mark} {}{fields}", safe(&file.key));
+        let _ = writeln!(
+            out,
+            "{} {}{fields}",
+            tone.bold().force_styling(color).apply_to(mark),
+            safe(&file.key)
+        );
     }
     if result.packages_changed {
         let _ = writeln!(out, "Package inventory changed.");
     }
+    let caution = Style::new().bold().yellow().force_styling(color);
     if !result.coverage.is_empty() {
         let count = |status| {
             result
@@ -235,7 +264,8 @@ pub fn save(result: &lyfy::Saved) -> String {
         {
             let _ = writeln!(
                 out,
-                "UNRESOLVED {}: {}",
+                "{} {}: {}",
+                caution.apply_to("UNRESOLVED"),
                 safe(&item.key),
                 safe(&item.reason)
             );
@@ -244,23 +274,21 @@ pub fn save(result: &lyfy::Saved) -> String {
     for diagnostic in &result.diagnostics {
         let _ = writeln!(
             out,
-            "INCOMPLETE {}: {}",
+            "{} {}: {}",
+            caution.apply_to("INCOMPLETE"),
             safe(&diagnostic.path),
             safe(&diagnostic.detail)
         );
     }
     for mount in &result.mounts {
-        let _ = writeln!(
-            out,
-            "\nMount {} at {}",
-            safe(&mount.name),
-            safe(&mount.path)
-        );
+        let mount_heading = format!("Mount {} at {}", safe(&mount.name), safe(&mount.path));
+        let _ = writeln!(out, "\n{}", heading(color).apply_to(mount_heading));
         if let Some(result) = &mount.result {
-            out.push_str(&save(result));
+            out.push_str(&save(result, color));
         }
         if let Some(error) = &mount.error {
-            let _ = writeln!(out, "FAILED: {}", safe(error));
+            let failure = Style::new().bold().red().force_styling(color);
+            let _ = writeln!(out, "{}: {}", failure.apply_to("FAILED"), safe(error));
         }
     }
     if let Some(path) = &result.manifest {
@@ -292,10 +320,65 @@ pub fn save(result: &lyfy::Saved) -> String {
     }
     out
 }
+
+// Enhance the existing human-readable plan without changing its serialization.
+pub fn plan(text: String, color: bool) -> String {
+    if !color {
+        return text;
+    }
+
+    let section = heading(true);
+    let attention = Style::new().bold().yellow().force_styling(true);
+    let json = text.starts_with('{');
+    let mut rendered = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches('\n');
+        let field = body.trim_start();
+        let style = if json {
+            match field
+                .strip_prefix('"')
+                .and_then(|text| text.split_once("\": "))
+            {
+                Some(("conflict", value)) if value.trim_end_matches(',') != "null" => {
+                    Some(&attention)
+                }
+                Some((
+                    "plan" | "report" | "changes" | "dependencies" | "diagnostics" | "coverage",
+                    _,
+                )) => Some(&section),
+                _ => None,
+            }
+        } else if field.starts_with("conflict = ") {
+            Some(&attention)
+        } else if field.starts_with('[') && field.ends_with(']') {
+            Some(&section)
+        } else {
+            None
+        };
+        if let Some(style) = style {
+            let _ = write!(rendered, "{}{}", style.apply_to(body), &line[body.len()..]);
+        } else {
+            rendered.push_str(line);
+        }
+    }
+    rendered
+}
 #[cfg(test)]
 mod tests {
     #[test]
     fn filesystem_text_cannot_inject_terminal_controls() {
         assert_eq!(super::safe("имя\n\u{1b}[2J"), "имя\\n\\u{1b}[2J");
+    }
+
+    #[test]
+    fn plan_highlighting_preserves_the_serialized_result() {
+        for plan in [
+            "[plan]\nchanges = []\n",
+            "{\n  \"plan\": {\n    \"changes\": [],\n    \"conflict\": \"review\"\n  }\n}",
+        ] {
+            let styled = super::plan(plan.to_owned(), true);
+            assert_ne!(styled, plan);
+            assert_eq!(console::strip_ansi_codes(&styled), plan);
+        }
     }
 }

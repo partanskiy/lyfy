@@ -5,7 +5,7 @@ use lyfy::{Report, RuleId, RuleSpec, Severity};
 use serde::Serialize;
 use std::{
     fs,
-    io::{self, IsTerminal, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -100,10 +100,7 @@ impl Destination {
         Ok(Self { pending })
     }
     pub fn publish(mut self, launch: &Launch, report: &Report) -> Result<()> {
-        let color = self.pending.is_none()
-            && io::stdout().is_terminal()
-            && std::env::var_os("NO_COLOR").is_none()
-            && std::env::var("TERM").is_ok_and(|term| term != "dumb");
+        let color = self.pending.is_none() && presentation::terminal_color(&io::stdout());
         let text = encode(report, &launch.format, color)?;
         if let Some((mut file, path)) = self.pending.take() {
             writeln!(file, "{text}")?;

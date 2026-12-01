@@ -4,10 +4,10 @@ use anyhow::{Result, ensure};
 use clap::Parser;
 use inputs::{
     cli::{Cli, Command},
-    configuration, privileges, progress, reporting, save_privileges,
+    configuration, presentation, privileges, progress, reporting, save_privileges,
 };
 use lyfy::Context;
-use std::process::ExitCode;
+use std::{io, process::ExitCode};
 
 fn run() -> Result<u8> {
     let cli = Cli::parse();
@@ -69,7 +69,10 @@ fn run() -> Result<u8> {
         if let lyfy::Data::Save(result) = &outcome.data
             && !result.complete
         {
-            eprintln!("{}", inputs::presentation::save(result));
+            eprintln!(
+                "{}",
+                presentation::save(result, presentation::terminal_color(&io::stderr()))
+            );
         }
         return Ok(outcome.exit_code);
     }
@@ -132,17 +135,16 @@ fn run() -> Result<u8> {
     } else {
         lyfy::execute(&context, request)?
     };
-    let public = inputs::presentation::data(&outcome.data)?;
-    let text = match launch.format.as_str() {
-        "text" if matches!(outcome.data, lyfy::Data::Save(_)) => {
-            let lyfy::Data::Save(result) = &outcome.data else {
-                unreachable!()
-            };
-            inputs::presentation::save(result)
-        }
-        "json" => serde_json::to_string_pretty(&public)?,
-        "yaml" => serde_yaml_ng::to_string(&public)?,
-        _ => toml::to_string_pretty(&public).unwrap_or(serde_json::to_string_pretty(&public)?),
+    let public = presentation::data(&outcome.data)?;
+    let color = presentation::terminal_color(&io::stdout());
+    let default =
+        || toml::to_string_pretty(&public).or_else(|_| serde_json::to_string_pretty(&public));
+    let text = match (launch.format.as_str(), &outcome.data) {
+        ("text", lyfy::Data::Save(result)) => presentation::save(result, color),
+        ("text", _) => presentation::plan(default()?, color),
+        ("json", _) => serde_json::to_string_pretty(&public)?,
+        ("yaml", _) => serde_yaml_ng::to_string(&public)?,
+        _ => default()?,
     };
     println!("{text}");
     Ok(outcome.exit_code)
@@ -152,7 +154,12 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("lyfy: {error:#}");
+            let label = console::Style::new()
+                .bold()
+                .red()
+                .for_stderr()
+                .force_styling(presentation::terminal_color(&io::stderr()));
+            eprintln!("{}: {error:#}", label.apply_to("lyfy"));
             ExitCode::from(2)
         }
     }
