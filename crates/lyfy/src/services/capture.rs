@@ -165,3 +165,169 @@ pub fn scan(
             captured.issue(
                 &Path::new("/").join(path.strip_prefix(&config.root)?),
                 "unclassified Git project; configure a nested git_project mount",
+            );
+        }
+    }
+    observer(Observation::SaveStage("verifying capture"));
+    for key in captured.tree.keys().cloned().collect::<Vec<_>>() {
+        let path = config.path_for_key(&key)?;
+        if captured.tree[&key].application.is_some() {
+            continue;
+        }
+        match observe(config, &root, &path) {
+            Ok(Some((node, _))) if captured.tree.get(&key) == Some(&node) => {}
+            Ok(_) => {
+                captured.tree.remove(&key);
+                captured.issue(&path, "file changed during save");
+            }
+            Err(error) => {
+                captured.tree.remove(&key);
+                captured.issue(&path, error);
+            }
+        }
+    }
+    crate::services::files::link_tree(config, &root, &mut captured.tree)?;
+    let mut groups = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for (key, node) in &captured.tree {
+        if matches!(node.content, Content::File { .. }) {
+            groups
+                .entry(node.hardlink.as_ref().unwrap_or(key).clone())
+                .or_default()
+                .push(key.clone());
+        }
+    }
+    for keys in groups.values() {
+        let path = config.path_for_key(&keys[0])?;
+        if root
+            .metadata(&path)?
+            .is_some_and(|stat| stat.st_nlink as usize > keys.len())
+        {
+            for key in keys {
+                captured.tree.remove(key);
+                captured.issue(&config.path_for_key(key)?, "hardlink group extends outside this VFS scope; include the complete group in one scope");
+            }
+        }
+    }
+    for (key, node) in &mut captured.tree {
+        let path = config.path_for_key(key)?;
+        node.package_baseline =
+            package_files::description(&package_files, &path, node).map(Box::new);
+        if let Some(package) = package_files::candidate(
+            &package_files,
+            &root,
+            &path,
+            node,
+            &config.package_file_policy,
+        )? {
+            let Content::File { sha256 } = &node.content else {
+                unreachable!()
+            };
+            node.content = Content::PackageFile {
+                package: package.clone(),
+                sha256: sha256.clone(),
+            };
+        } else if persist && omitted.contains(key) {
+            let Content::File { sha256 } = &node.content else {
+                unreachable!()
+            };
+            store.put_file(sha256, &mut root.open_content(&path)?)?;
+        }
+    }
+    if let Some(index) = package_files {
+        anyhow::ensure!(
+            crate::infrastructure::pacman::inventory(config)? == index.packages,
+            "package inventory changed during capture"
+        );
+        let mut inventory = index.packages;
+        let observed = inventory.clone();
+        let names = (!config.check_packages).then(|| {
+            captured
+                .tree
+                .values()
+                .filter_map(|n| n.package().map(|p| p.name.clone()))
+                .collect()
+        });
+        crate::services::packages::capture_sources(
+            context,
+            persist,
+            &mut inventory,
+            names.as_ref(),
+        )?;
+        anyhow::ensure!(
+            crate::infrastructure::pacman::inventory(config)? == observed,
+            "package inventory changed during source capture"
+        );
+        for node in captured.tree.values_mut() {
+            if let Some(baseline) = &mut node.package_baseline {
+                baseline.package.origin = None;
+            }
+            if let Content::PackageFile { package, .. } = &mut node.content {
+                package.origin = None;
+            }
+        }
+        if let Some(names) = &names {
+            inventory.retain(|p| names.contains(&p.name));
+        }
+        let complete = config.check_packages || inventory.is_empty();
+        captured.inventory = Some(crate::domain::packages::PackageCapture {
+            packages: (!inventory.is_empty()).then_some(inventory),
+            inventory: complete,
+        });
+        for path in index.absent {
+            let path = Path::new(&path);
+            anyhow::ensure!(
+                root.metadata(path)?.is_none(),
+                "package path appeared during capture"
+            );
+            captured.deletions.insert(config.key(path)?);
+        }
+    }
+    crate::services::projects::capture(context, &mut captured.tree, persist)?;
+    let source_mounts = crate::services::external::finish(context, &topology, &mut captured.tree)?;
+    if !source_mounts.is_empty() {
+        captured.system_state = Some(crate::domain::system_state::SystemState {
+            source_mounts,
+            ..Default::default()
+        });
+    }
+    captured.system_state = crate::services::system::capture(
+        context,
+        &captured.tree,
+        &captured.deletions,
+        captured.system_state.take(),
+    )?;
+    crate::services::external::finish(context, &topology, &mut captured.tree)?;
+    if let Some(expected) = initial_packages {
+        anyhow::ensure!(
+            crate::infrastructure::pacman::inventory(config)? == expected,
+            "package inventory changed during final provider capture"
+        );
+    }
+    retain_previous(context, &mut captured)?;
+    captured
+        .diagnostics
+        .sort_by(|a, b| a.path.cmp(&b.path).then(a.detail.cmp(&b.detail)));
+    captured.diagnostics.dedup();
+    Ok(captured)
+}
+
+pub fn retain_previous(context: &Context, captured: &mut Captured) -> Result<()> {
+    let config = &context.config;
+    // A skipped subtree must not turn its previously saved files into deletions.
+    if !captured.diagnostics.is_empty() && context.repository.has_head(&config.host)? {
+        let id = context.repository.head(&config.host)?;
+        let (_, previous) = context.repository.effective(&config.host, &id)?;
+        for (key, node) in previous {
+            let path = config.path_for_key(&key)?;
+            if config.managed(&path)
+                && captured
+                    .diagnostics
+                    .iter()
+                    .any(|d| path.starts_with(PathBuf::from(&d.path)))
+            {
+                captured.tree.insert(key, node);
+            }
+        }
+    }
+    Ok(())
+}
