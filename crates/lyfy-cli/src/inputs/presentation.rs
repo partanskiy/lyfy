@@ -158,3 +158,144 @@ pub fn text(report: &Report, color: bool) -> String {
     out
 }
 
+// Escape controls from filenames and external tools without losing Unicode names.
+pub fn safe(text: &str) -> String {
+    text.chars()
+        .flat_map(|ch| {
+            if ch.is_control() {
+                ch.escape_default().collect::<Vec<_>>()
+            } else {
+                vec![ch]
+            }
+        })
+        .collect()
+}
+
+pub fn save(result: &lyfy::Saved) -> String {
+    let status = if !result.complete && !result.created {
+        "incomplete capture; no snapshot published"
+    } else if !result.complete {
+        "saved with diagnostics"
+    } else if result.dry_run {
+        "preview"
+    } else if result.created {
+        "saved"
+    } else {
+        "unchanged"
+    };
+    let mut out = format!("lyfy save: {status}\nHost: {}\n", safe(&result.host));
+    if let Some(snapshot) = &result.snapshot {
+        let label = if result.dry_run {
+            "Previous snapshot"
+        } else {
+            "Snapshot"
+        };
+        let _ = writeln!(out, "{label}: {}", safe(snapshot));
+    }
+    let _ = writeln!(
+        out,
+        "{} entries; {} added, {} modified, {} deleted",
+        result.entries, result.added, result.modified, result.deletions
+    );
+    for file in &result.files {
+        let mark = match file.kind {
+            lyfy::SaveChangeKind::Added => '+',
+            lyfy::SaveChangeKind::Modified => '~',
+            lyfy::SaveChangeKind::Deleted => '-',
+        };
+        let fields = if file.fields.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", file.fields.join(", "))
+        };
+        let _ = writeln!(out, "{mark} {}{fields}", safe(&file.key));
+    }
+    if result.packages_changed {
+        let _ = writeln!(out, "Package inventory changed.");
+    }
+    if !result.coverage.is_empty() {
+        let count = |status| {
+            result
+                .coverage
+                .iter()
+                .filter(|item| item.status == status)
+                .count()
+        };
+        let _ = writeln!(
+            out,
+            "Recovery coverage: {} accounted, {} excluded, {} unresolved",
+            count(lyfy::CoverageStatus::Accounted),
+            count(lyfy::CoverageStatus::Excluded),
+            count(lyfy::CoverageStatus::Unresolved)
+        );
+        for item in result
+            .coverage
+            .iter()
+            .filter(|item| item.status == lyfy::CoverageStatus::Unresolved)
+        {
+            let _ = writeln!(
+                out,
+                "UNRESOLVED {}: {}",
+                safe(&item.key),
+                safe(&item.reason)
+            );
+        }
+    }
+    for diagnostic in &result.diagnostics {
+        let _ = writeln!(
+            out,
+            "INCOMPLETE {}: {}",
+            safe(&diagnostic.path),
+            safe(&diagnostic.detail)
+        );
+    }
+    for mount in &result.mounts {
+        let _ = writeln!(
+            out,
+            "\nMount {} at {}",
+            safe(&mount.name),
+            safe(&mount.path)
+        );
+        if let Some(result) = &mount.result {
+            out.push_str(&save(result));
+        }
+        if let Some(error) = &mount.error {
+            let _ = writeln!(out, "FAILED: {}", safe(error));
+        }
+    }
+    if let Some(path) = &result.manifest {
+        let _ = writeln!(
+            out,
+            "Confirmed generations: {}",
+            safe(&path.to_string_lossy())
+        );
+    }
+    if let Some(path) = &result.exported {
+        let _ = writeln!(out, "Export: {}", safe(&path.to_string_lossy()));
+    }
+    for replica in &result.replicas {
+        let _ = writeln!(
+            out,
+            "Replica {}: {:?}",
+            safe(&replica.backend),
+            replica.status
+        );
+        if let Some(error) = &replica.error {
+            let _ = writeln!(out, "  {}", safe(error));
+        }
+    }
+    if result.dry_run {
+        let _ = writeln!(
+            out,
+            "Preview complete; run lyfy save to publish the current state."
+        );
+    }
+    out
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn filesystem_text_cannot_inject_terminal_controls() {
+        assert_eq!(super::safe("имя\n\u{1b}[2J"), "имя\\n\\u{1b}[2J");
+    }
+}
