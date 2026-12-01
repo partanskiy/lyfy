@@ -243,3 +243,247 @@ impl Config {
                         .selected_mounts
                         .iter()
                         .any(|m| m == self.path_owner(&self.logical(selected).unwrap())),
+                "path selection contradicts selected_mounts"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn logical(&self, value: &str) -> Result<PathBuf> {
+        let path = if value == "~" {
+            self.home_dir.clone()
+        } else if let Some(rest) = value.strip_prefix("~/") {
+            self.home_dir.join(rest)
+        } else {
+            PathBuf::from(value)
+        };
+        absolute(&path)?;
+        Ok(path)
+    }
+
+    pub fn physical(&self, logical: &Path) -> PathBuf {
+        self.root
+            .join(logical.strip_prefix("/").expect("validated absolute path"))
+    }
+
+    pub fn privileged_state_dir(&self) -> Result<PathBuf> {
+        let identity = self
+            .state_dir
+            .to_str()
+            .context("privileged state identity requires UTF-8")?;
+        Ok(PathBuf::from("/var/lib/lyfy/apply")
+            .join(crate::domain::state::digest(identity.as_bytes())))
+    }
+
+    pub fn key(&self, path: &Path) -> Result<String> {
+        absolute(path)?;
+        let (prefix, relative) = if let Ok(p) = path.strip_prefix(&self.home_dir) {
+            ("home", p)
+        } else {
+            ("system", path.strip_prefix("/")?)
+        };
+        let relative = relative
+            .to_str()
+            .context("non-UTF-8 paths cannot be stored in a manifest")?;
+        Ok(format!("{prefix}/{relative}"))
+    }
+
+    pub fn path_for_key(&self, key: &str) -> Result<PathBuf> {
+        let (prefix, relative) = key.split_once('/').context("invalid target key")?;
+        if relative.is_empty() {
+            return match prefix {
+                "home" => Ok(self.home_dir.clone()),
+                "system" => Ok(PathBuf::from("/")),
+                _ => bail!("unknown target namespace"),
+            };
+        }
+        let rel = Path::new(relative);
+        ensure!(
+            relative
+                .split('/')
+                .all(|p| !p.is_empty() && p != "." && p != ".."),
+            "unsafe target key"
+        );
+        ensure!(
+            rel.components().all(|c| matches!(c, Component::Normal(_))),
+            "unsafe target key"
+        );
+        match prefix {
+            "home" => Ok(self.home_dir.join(rel)),
+            "system" => Ok(Path::new("/").join(rel)),
+            _ => bail!("unknown target namespace"),
+        }
+    }
+
+    pub fn generated(&self, path: &Path) -> Option<crate::domain::system_state::GeneratedKind> {
+        self.system_resources.iter().find_map(|r| match r {
+            crate::domain::system_state::SystemResourceRequest::Generated {
+                path: declared,
+                producer,
+            } if self.logical(declared).is_ok_and(|p| p == path) => Some(*producer),
+            _ => None,
+        })
+    }
+
+    pub fn application(
+        &self,
+        path: &Path,
+    ) -> Option<crate::domain::system_state::ApplicationExport> {
+        self.system_resources.iter().find_map(|r| match r {
+            crate::domain::system_state::SystemResourceRequest::Application {
+                path: declared,
+                format,
+                sensitive,
+            } if self.logical(declared).is_ok_and(|p| p == path) => {
+                Some(crate::domain::system_state::ApplicationExport {
+                    format: *format,
+                    sensitive: *sensitive,
+                })
+            }
+            _ => None,
+        })
+    }
+
+    pub fn excluded(&self, logical: &Path) -> bool {
+        if let Some(mount) = self
+            .mounts
+            .iter()
+            .find(|m| self.include == vec![m.path.clone()])
+            && let Ok(point) = self.logical(&mount.path)
+            && logical.starts_with(&point)
+        {
+            if mount.properties_only && logical != point {
+                return true;
+            }
+            if !mount.include.is_empty()
+                && !mount.include.iter().any(|p| {
+                    self.logical(p)
+                        .is_ok_and(|p| logical.starts_with(&p) || p.starts_with(logical))
+                })
+            {
+                return true;
+            }
+        }
+        if logical
+            .extension()
+            .is_some_and(|e| e == "pacnew" || e == "pacsave")
+            && self.excluded(&logical.with_extension(""))
+        {
+            return true;
+        }
+        if self.system_resources.iter().any(|r| match r {
+            crate::domain::system_state::SystemResourceRequest::Application { path, .. } => {
+                self.logical(path).is_ok_and(|p| {
+                    ["-wal", "-shm", "-journal"]
+                        .iter()
+                        .any(|suffix| logical == Path::new(&format!("{}{suffix}", p.display())))
+                })
+            }
+            _ => false,
+        }) {
+            return true;
+        }
+        let physical = self.physical(logical);
+        let protected = [
+            "/proc",
+            "/sys",
+            "/dev",
+            "/run",
+            "/tmp",
+            "/var/tmp",
+            "/var/cache",
+            "/var/lib/pacman",
+            "/etc/passwd",
+            "/etc/passwd-",
+            "/etc/group",
+            "/etc/group-",
+            "/etc/subuid",
+            "/etc/subuid-",
+            "/etc/subgid",
+            "/etc/subgid-",
+            "/etc/shadow",
+            "/etc/shadow-",
+            "/etc/gshadow",
+            "/etc/gshadow-",
+            "/etc/.pwd.lock",
+        ];
+        self.system_resources.iter().any(|r| {
+            matches!(r,
+            crate::domain::system_state::SystemResourceRequest::Excluded { path, .. }
+            if self.logical(path).is_ok_and(|p| logical.starts_with(p)))
+        }) || protected.iter().any(|p| logical.starts_with(p))
+            || [&self.export_file, &self.import_file]
+                .into_iter()
+                .flatten()
+                .any(|p| physical.starts_with(p))
+            || physical.starts_with(&self.data_dir)
+            || physical.starts_with(&self.state_dir)
+            || self
+                .exclude
+                .iter()
+                .any(|p| self.logical(p).is_ok_and(|p| logical.starts_with(p)))
+    }
+
+    pub fn managed(&self, logical: &Path) -> bool {
+        !self.excluded(logical)
+            && self
+                .include
+                .iter()
+                .any(|p| self.logical(p).is_ok_and(|p| logical.starts_with(p)))
+    }
+}
+
+fn strict_capture() -> String {
+    "strict".into()
+}
+
+fn system_checks() -> bool {
+    true
+}
+
+fn capture_package_files() -> String {
+    "capture".into()
+}
+
+fn locked_packages() -> String {
+    "locked".into()
+}
+
+pub fn absolute(path: &Path) -> Result<()> {
+    ensure!(
+        path.is_absolute()
+            && path
+                .components()
+                .all(|c| matches!(c, Component::RootDir | Component::Normal(_))),
+        "expected absolute path without . or ..: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+pub fn identifier(value: &str) -> Result<()> {
+    ensure!(
+        !value.is_empty()
+            && value.len() <= 128
+            && !value.starts_with('.')
+            && value
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c)),
+        "invalid host identifier"
+    );
+    Ok(())
+}
+
+pub fn is_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+pub fn is_revision(value: &str) -> bool {
+    [40, 64].contains(&value.len())
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
