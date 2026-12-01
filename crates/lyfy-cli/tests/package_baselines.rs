@@ -206,3 +206,201 @@ fn changed_executables_follow_explicit_policy_and_new_baselines_need_review() {
     assert_eq!(f.read("etc/example.conf"), "keep local\n");
 }
 
+#[test]
+fn root_and_home_directory_properties_survive_archive_restore() {
+    let f = Fixture::new();
+    fs::set_permissions(&f.root, fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(f.root.join("home/test"), fs::Permissions::from_mode(0o750)).unwrap();
+    let archive = f.temp.path().join("root.lyfy");
+    f.ok(&[
+        "save",
+        "--include",
+        "/",
+        "--export_file",
+        archive.to_str().unwrap(),
+    ]);
+    let snapshot = f.snapshot("laptop");
+    assert_eq!(snapshot["schema"], 9);
+    assert_eq!(snapshot["changes"]["system/"]["mode"], 0o555);
+    assert_eq!(snapshot["changes"]["home/"]["mode"], 0o750);
+    fs::set_permissions(&f.root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(f.root.join("home/test"), fs::Permissions::from_mode(0o700)).unwrap();
+    f.ok(&[
+        "apply",
+        "--include",
+        "/",
+        "--import_file",
+        archive.to_str().unwrap(),
+        "--overwrite",
+        "true",
+        "--write",
+    ]);
+    assert_eq!(fs::metadata(&f.root).unwrap().mode() & 0o7777, 0o555);
+    assert_eq!(
+        fs::metadata(f.root.join("home/test")).unwrap().mode() & 0o7777,
+        0o750
+    );
+    assert_eq!(f.ok(&["save", "--include", "/"])["created"], false);
+    assert!(Path::new(&f.root).is_dir());
+    fs::set_permissions(&f.root, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn package_hardlinks_keep_concrete_objects_and_restore_their_topology() {
+    let f = Fixture::new();
+    package(&f);
+    fs::hard_link(f.root.join("usr/bin/demo"), f.root.join("usr/bin/copy")).unwrap();
+    save(&f, "directory", &[]);
+    assert!(f.data.join("objects").join(hash(b"binary\n")).exists());
+    fs::remove_file(f.root.join("usr/bin/copy")).unwrap();
+    f.ok(&[
+        "apply",
+        "--include",
+        "/etc,/usr/bin",
+        "--overwrite",
+        "true",
+        "--write",
+    ]);
+    assert_eq!(
+        fs::metadata(f.root.join("usr/bin/demo")).unwrap().ino(),
+        fs::metadata(f.root.join("usr/bin/copy")).unwrap().ino()
+    );
+}
+
+#[test]
+fn shared_literal_config_updates_preserve_the_hosts_package_baseline() {
+    let f = Fixture::new();
+    package(&f);
+    f.ok(&["save", "--host", "common"]);
+    f.ok(&[
+        "save",
+        "--check_packages",
+        "true",
+        "--base_host",
+        "common",
+        "--include",
+        "/etc,/usr/bin",
+    ]);
+    f.write("etc/example.conf", "shared config update\n");
+    f.ok(&["save", "--host", "common"]);
+    f.write("etc/example.conf", "common\n");
+    f.ok(&[
+        "save",
+        "--check_packages",
+        "true",
+        "--base_host",
+        "common",
+        "--include",
+        "/etc,/usr/bin",
+    ]);
+    let state = f.snapshot("laptop");
+    assert_eq!(
+        state["changes"]["system/etc/example.conf"]["content"]["kind"],
+        "file"
+    );
+    assert_eq!(
+        state["changes"]["system/etc/example.conf"]["package_baseline"]["package"]["name"],
+        "demo"
+    );
+    assert_eq!(f.read("etc/example.conf"), "common\n");
+    assert_eq!(
+        f.ok(&[
+            "save",
+            "--check_packages",
+            "true",
+            "--include",
+            "/etc,/usr/bin"
+        ])["created"],
+        false
+    );
+    f.ok(&[
+        "apply",
+        "--check_packages",
+        "true",
+        "--include",
+        "/etc,/usr/bin",
+        "--write",
+    ]);
+    assert_eq!(f.read("etc/example.conf"), "shared config update\n");
+    f.ok(&[
+        "save",
+        "--check_packages",
+        "true",
+        "--include",
+        "/etc,/usr/bin",
+    ]);
+    assert_eq!(
+        f.ok(&[
+            "save",
+            "--check_packages",
+            "true",
+            "--include",
+            "/etc,/usr/bin"
+        ])["created"],
+        false
+    );
+}
+
+#[test]
+fn service_definition_dependencies_include_the_owning_package() {
+    use std::io::Write;
+    let f = Fixture::new();
+    package(&f);
+    fs::create_dir_all(f.root.join("usr/lib/systemd/system")).unwrap();
+    fs::create_dir_all(f.root.join("etc/systemd/system/multi-user.target.wants")).unwrap();
+    f.write(
+        "usr/lib/systemd/system/fixture.service",
+        "[Service]\nExecStart=/usr/bin/demo\n",
+    );
+    std::os::unix::fs::symlink(
+        "/usr/lib/systemd/system/fixture.service",
+        f.root
+            .join("etc/systemd/system/multi-user.target.wants/fixture.service"),
+    )
+    .unwrap();
+    let files = f.root.join("var/lib/pacman/local/demo-1-1/files");
+    let list = fs::read_to_string(&files).unwrap().replace(
+        "%FILES%\n",
+        "%FILES%\nusr/lib/systemd/system/fixture.service\n",
+    );
+    fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&files)
+        .unwrap()
+        .write_all(list.as_bytes())
+        .unwrap();
+    let resources = serde_json::json!([{"kind":"service","name":"fixture.service"}]).to_string();
+    f.ok(&[
+        "save",
+        "--check_packages",
+        "true",
+        "--system_resources",
+        &resources,
+    ]);
+    let state = f.snapshot("laptop");
+    assert_eq!(
+        state["system_state"]["services"][0]["definition"]["package"]["name"],
+        "demo"
+    );
+    fs::remove_file(f.root.join("usr/lib/systemd/system/fixture.service")).unwrap();
+    let output = f.run(&[
+        "apply",
+        "--check_packages",
+        "true",
+        "--restore_services",
+        "true",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        plan["dependencies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(
+                |d| d["key"] == "system/usr/lib/systemd/system/fixture.service"
+                    && d["package"]["name"] == "demo"
+            )
+    );
+}
