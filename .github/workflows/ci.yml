@@ -73,3 +73,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked --release -p lyfy-cli --bin lyfy
       - run: cargo build -p lyfy --locked --release
+
+  arch-package:
+    name: Arch package (x86_64)
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:base-devel
+    steps:
+      - name: Install pacman-managed build dependencies
+        run: pacman -Syu --noconfirm --needed rust python git groff pkgconf libarchive licenses
+      - uses: actions/checkout@v4
+      - name: Build from the release source archive as an unprivileged user
+        run: |
+          install -d -m755 -o nobody -g nobody /tmp/lyfy-arch-package
+          runuser -u nobody -- env CARGO_HOME=/tmp/lyfy-arch-package/cargo \
+            bash scripts/check-arch-package.sh /tmp/lyfy-arch-package
