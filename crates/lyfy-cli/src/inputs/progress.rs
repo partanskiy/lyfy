@@ -1,6 +1,6 @@
 //! Terminal feedback only. Never writes findings to stdout.
 use super::presentation::safe;
-use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar, ProgressState, ProgressStyle};
 use lyfy::{CheckStatus, Observation};
 use std::{
     io::{self, IsTerminal, Write},
@@ -8,10 +8,10 @@ use std::{
 };
 
 const TICK: Duration = Duration::from_millis(80);
-const SPINNER: &str = "  {spinner:.cyan} {elapsed_precise:.dim}  {wide_msg}";
+const SPINNER: &str = " {spinner:.cyan} {clock:.dim} {wide_msg}";
 const COUNTED: &str =
-    "  {spinner:.cyan} {elapsed_precise:.dim}  {wide_msg}\n  {wide_bar:.cyan/dim}  {pos}/{len}";
-const CAPTURE: &str = "  {spinner:.cyan} {elapsed_precise:.dim}  {wide_msg}  {prefix:.dim}";
+    " {spinner:.cyan} {clock:.dim} {wide_msg}\n   {wide_bar:.cyan/dim}  {pos}/{len}";
+const CAPTURE: &str = " {spinner:.cyan} {clock:.dim} {wide_msg} {prefix:.dim}";
 
 fn interactive(mode: &str) -> bool {
     mode == "auto"
@@ -22,6 +22,13 @@ fn interactive(mode: &str) -> bool {
 fn spinner(template: &str) -> ProgressStyle {
     ProgressStyle::with_template(template)
         .unwrap()
+        .with_key(
+            "clock",
+            |state: &ProgressState, out: &mut dyn std::fmt::Write| {
+                let seconds = state.elapsed().as_secs();
+                let _ = write!(out, "{:02}:{:02}", seconds / 60, seconds % 60);
+            },
+        )
         .tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", " "])
 }
 
