@@ -237,3 +237,240 @@ activates its most specific owning collection, even when apply=false. Nested
 collections remain unselected unless named explicitly. Selection intersects any
 selected_mounts restriction and never changes capture include/exclude policy.
 
+```sh
+lyfy apply --selected_paths '~/Pictures/2025'
+lyfy apply --selected_paths '~/Pictures/2025' --write
+lyfy apply --selected_resources '[{"collection":"default","host":"laptop","subject":{"kind":"path","key":"home/.config/app"}}]'
+```
+
+Resource identities select exact paths or installed package names in the owning
+collection and host. Unknown/unmanaged selectors fail. Path-only restoration
+does not query or install unrelated packages. Selected package-provided files
+explicitly require verification of their provider. Flags, LYFY_SELECTED_PATHS and
+LYFY_SELECTED_RESOURCES replace lower-priority lists. An empty path flag clears
+the list; resource flags/ENV accept a complete JSON array. Selectors are apply-only.
+
+Plans list required directories and hardlinks outside the selection. Existing
+dependencies are guarded against concurrent changes; an unsatisfied dependency
+blocks writing until the selection is explicitly expanded. Partial receipts
+retain all unaffected entries, including tracked deletions. overwrite and prune
+remain explicit. SnapshotView selection does not restrict the underlying snapshot.
+
+## External filesystems
+
+Mount topology is checked before walking and before publication. Unknown mounted
+subtrees require classification or exclusion. An external declaration pins its
+volume identity, including a block filesystem UUID where available. A FUSE/cloud
+connection can use a small, pre-existing unique identity_file relative to its root.
+Save reads this marker and does not create it. Source names are hashed, so connection
+strings do not enter manifests. Without a UUID/marker, the pin identifies one mount
+instance within the current boot; reattachment needs explicit identity review.
+A reused device or connection name is insufficient.
+
+```toml
+[[mounts]]
+name = "photos"
+path = "~/CloudPhotos"
+backend = "backup"
+external = { recovery = "independent_copy", identity_file = ".lyfy-volume-id" }
+```
+
+connection records the connection/volume requirement and root metadata without
+copying remote files. Apply requires that connection already be attached; lyfy
+does not obtain its credentials or invoke arbitrary mount commands. independent_copy
+retains contents and requires the matching mount for an ordinary restore.
+An explicit target policy recovery="materialize" restores retained data locally
+only into an unmounted target. Connection-only state has no contents to materialize.
+Use a new ordinary collection when reclassifying the materialized local tree.
+
+Disconnected or replaced mounts cannot publish deletions. Source and destination
+descriptors hold verified boundaries open. Apply rechecks topology and markers
+between actions and rejects new crossings. A detach cannot redirect writes into
+the newly exposed underlying directory. Nested selection rules remain in force.
+Linux metadata is checked against the destination filesystem before writes.
+
+## Git projects
+
+Set git_project=true on a named mount whose path is the repository root. Choose
+its backend independently of parent Projects storage; replicas can retain another
+copy. Parent capture stops at configured nested mounts, including unselected ones.
+Unclassified .git boundaries block complete capture until configured or excluded.
+
+The independent provider retains all locally available Git objects (including
+alternates and unpublished/index-only objects), refs, HEAD, index flags/stages,
+reflog object references, hooks, safe local settings and the concrete working tree.
+Untracked and ignored files are included unless explicitly excluded. Git object
+packs and index stat/cache data are normalized; this is logical repository recovery,
+not preservation of its physical loose/packed layout. Save never commits local
+work, runs hooks, pushes or fetches implicitly. Credential-bearing remotes,
+connection settings, FETCH_HEAD descriptions and reflog messages are excluded.
+
+Missing objects, shallow history, linked worktrees, split/sparse indexes, current
+submodules and LFS pointers produce explicit diagnostics. These layouts require
+migration to a supported complete boundary before independent capture. External-only
+remote recovery is not advertised. Retained project copies restore without a
+source remote. Full metadata restore requires explicit selection of the entire
+project and review of unknown target Git metadata. A selected working file uses
+ordinary file reconciliation without resetting HEAD, refs or the index. Git fsck
+checks a disposable source before writes and verifies the restored repository.
+
+## History and replicas
+
+History defaults to retained. retain=0 keeps all history; a positive value keeps
+that many recent snapshots per host, every current host state and every pinned
+base reachable from them. current_only requires retain=0 and keeps current
+states plus pinned dependencies. Git preserves its native history; current_only
+and retention pruning are rejected for Git destinations, including replicas.
+An existing host retains its accepted base when base_host is omitted. An explicit
+base_host selects that host's latest generation for three-way reconciliation:
+old common, incoming common and saved host exceptions. Save then merges changed
+live observations separately. Unchanged live files cannot cancel an unapplied
+common update. Overlapping edits block publication and keep the previous pin;
+review and resolve the conflicting desired state before saving again. There is
+no automatic text merge. File deletions and package inventory use the same rule.
+Git generations are scoped to changes under the particular host, so saving one
+host cannot advance another host's base accidentally.
+
+Replicas copy the exact committed source generation and record its identity.
+They materialize pinned bases, so restoration does not depend on the source
+backend remaining online. Retrying an unchanged state does not create duplicate
+replica snapshots. A required replica failure returns 2 while still reporting
+the successful primary snapshot. replicas_required=false makes failures visible
+without failing an otherwise successful primary save. Each scope and replica
+reports its own outcome; there is no transaction across backends.
+
+## Encryption and connection material
+
+Directory, S3 and Yandex Disk backends support native age recipients. Install age using
+pacman, create an identity file and obtain its public recipient with age-keygen.
+Set the backend's recipients list to the public recipient, and configure the
+absolute identity_files paths for reading existing encrypted state. Git keeps
+readable payloads and rejects encryption; use directory/S3/Yandex Disk for that policy.
+
+```sh
+install -d -m 700 ~/.config/lyfy/keys
+age-keygen -o ~/.config/lyfy/keys/backup.agekey
+age-keygen -y ~/.config/lyfy/keys/backup.agekey
+```
+
+Private keys never enter manifests or ordinary reports. Active identity files,
+their canonical targets and loaded AWS credential files are protected from
+capture, including sudo capture. Additional physical files can be protected
+with protected_paths.
+The default lyfy/keys configuration directory is excluded even before an
+identity is configured, so generating a key does not add it to the next save.
+
+Encryption covers payloads, manifests and current pointers;
+host/object names, hashes and stored sizes remain visible. An encoding marker
+prevents silently changing encryption/recipient policy in an existing backend.
+Use export/import into a new destination when changing that policy.
+Other application configs may contain embedded secrets; review their selection
+and choose an encrypted destination when needed.
+
+S3 credentials come from AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY and optional
+AWS_SESSION_TOKEN, or the selected profile in AWS_SHARED_CREDENTIALS_FILE
+(default ~/.aws/credentials). An explicit backend profile selects the file
+profile; otherwise AWS_PROFILE/default is used after ENV credentials. IAM/SSO
+credential discovery and credential_process are not implemented. Credentials
+never enter manifests, reports or command arguments.
+
+S3 requires HTTPS, ListObjectsV2, ETags, conditional PUT and conditional DELETE.
+The collection writer lock probes conditional support before capture. Current
+pointers publish with an expected ETag; lost responses are checked before an
+outcome is reported. A crashed writer can leave writer.lock; confirm the writer
+has stopped and recover that lock explicitly through the S3 provider. Never
+delete another live writer's lock. Tests validate signed requests against an
+isolated HTTP implementation; deployment still needs provider-specific checks.
+Single uploaded payloads are limited to 5 GiB, including encryption overhead;
+multipart upload is not implemented. Bucket versioning/lifecycle is independent
+of lyfy retention. Failed attempts can leave unreferenced content until retention
+cleanup. Local Git never implicitly fetches, pushes or merges.
+
+## Yandex Disk
+
+Yandex Disk is a distinct REST backend:
+
+```toml
+[[backends]]
+name = "disk"
+kind = "yandex_disk"
+[backends.yandex]
+prefix = "app:/lyfy"
+token_file = "/home/example/.config/lyfy/keys/disk-token"
+```
+
+The default endpoint is https://cloud-api.yandex.net/v1/disk. OAuth comes from
+LYFY_YANDEX_TOKEN, an explicit token_env name, or a private caller-owned token_file.
+It is never a saved resource. Token files are protected from capture. HTTP settings
+and transfer URLs stay in private runtime files. Tokens go only to the API origin.
+Signed downloads follow validated Yandex URLs without forwarding OAuth.
+See the [official REST API](https://yandex.com/dev/disk/rest/).
+
+The adapter verifies immutable uploaded bytes, pagination and asynchronous operations.
+A cooperative exclusive directory lock serializes writers; a repeated create must
+fail before publication. There is no provider compare-and-swap claim. Never break a
+live lock. Interrupted locks require explicit provider recovery after verifying the
+writer stopped. A changed owner blocks later writes.
+
+Generation pointer bytes are verified before a ready-marker directory publishes them.
+Unready transfers are ignored. Lost responses are resolved by reading the exact
+generation. Current-only retention preserves pinned bases; the small immutable pointer
+journal remains. Partial failed payload transfers may require removal of unconfirmed
+orphan data before retrying. Metadata, archives, encryption and replicas use the shared
+state model. Loopback fixtures cover publication faults, history, partial restoration,
+token exclusion and encrypted offline archives. Live account compatibility remains
+unverified; tests use no real credentials or account.
+
+## Complete exports and imports
+
+Select exactly one scope for export/import. An export carries the resolved tree,
+metadata, known deletions, inventory and verified bytes, materializing pinned
+bases. It reads committed state and never recaptures live files. Existing export
+destinations are preserved; files publish atomically with mode 0600. Encrypted
+sources produce an age-encrypted archive. The filename does not select encoding.
+
+```sh
+lyfy save --selected_mounts system --export_file /absolute/system.lyfy
+lyfy save --selected_mounts system --import_file /absolute/system.lyfy
+lyfy apply --selected_mounts system --import_file /absolute/system.lyfy
+lyfy apply --selected_mounts system --import_file /absolute/system.lyfy --write
+```
+
+Save/import publishes into the selected backend. Apply/import uses a private
+temporary source without publishing to that backend. Import validates schema,
+scope, paths, hardlinks, metadata and every content hash before target writes.
+Truncation, extra content and unsupported declarations fail. Home namespaces
+map to the destination home_dir; numeric system IDs and named ACL IDs remain
+numeric. Archives provide an explicit migration path between Git/directory/S3.
+
+## Capture completeness and compatibility
+
+Regular files stream with bounded buffers. max_file_bytes=0 is unlimited locally;
+set a positive cap when desired. Unix modes including special bits, ownership,
+file/directory ACLs and xattr, hardlinks within a scope and symlinks are preserved.
+Hardlink groups extending outside a scope are diagnosed instead of flattened;
+include the complete group in one scope to preserve its topology.
+Sockets, devices, unsupported symlink attributes and non-UTF-8 names are explicit
+capture diagnostics. A scan is verified again but cannot freeze the filesystem;
+pause concurrent editors and package transactions for a coherent capture.
+
+capture_errors="strict" blocks publication when any path is incomplete.
+Explicit "skip" records diagnostics, preserves previously saved unreadable paths
+and returns 2. Incomplete snapshots are refused by apply. A failed export,
+retention or required replica after publication reports the committed ID and
+the follow-up failure, rather than claiming rollback.
+
+The current snapshot schema is 9 and portable archive schema is 7. Previous
+formats are deliberately unsupported; lyfy has no deployed-state compatibility
+requirement. Import/export transfers current state between supported backends,
+not older schemas. Files absent from an imported archive are unmentioned;
+only explicit saved tombstones can request deletion, even with prune enabled.
+Regular-file and symlink mtime is retained with nanosecond precision. Directory
+and runtime timestamps are outside the recovery promise. Public identities,
+persistent services, SQLite exports, generated state and boot/storage prerequisites
+are described in [system recovery](system-recovery.md). The generic
+migration workflow is in the [migration guide](migration.md).
+The Rust API uses Save { dry_run, capture_only };
+ordinary callers set capture_only=false. SnapshotView exposes resolved metadata
+and verified read streams. capture_only/CaptureArchive are the private read-only
+transport used by launch inputs, with no publication or authentication in core.
