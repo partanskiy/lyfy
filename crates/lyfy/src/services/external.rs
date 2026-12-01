@@ -191,3 +191,170 @@ pub fn finish(
     Ok(guard.source_mounts.clone())
 }
 
+pub fn source(context: &Context, guard: &CaptureGuard) -> Result<Root> {
+    Root::open(&context.config.root)?.bind_boundaries(&guard.descriptors)
+}
+
+pub fn plan(
+    context: &Context,
+    available: &Tree,
+    keys: &BTreeSet<String>,
+    system: Option<&crate::domain::system_state::SystemState>,
+) -> Result<(BTreeMap<String, ExternalMount>, Vec<RequiredDependency>)> {
+    let mut boundaries = BTreeMap::new();
+    for (key, mount) in system.into_iter().flat_map(|s| &s.source_mounts) {
+        if ancestry::selected(keys, key) {
+            boundaries.insert(key.clone(), ancestry::target_policy(context, key, mount)?);
+        }
+    }
+    for (key, node) in available {
+        if let Some(mount) = &node.mount
+            && ancestry::selected(keys, key)
+        {
+            boundaries.insert(key.clone(), ancestry::target_policy(context, key, mount)?);
+        }
+    }
+    let table = Table::read(&context.config.root)?;
+    let mut dependencies = Vec::new();
+    for configured in &context.config.mounts {
+        let Some(policy) = &configured.external else {
+            continue;
+        };
+        let point = context.config.logical(&configured.path)?;
+        let key = context.config.key(&point)?;
+        if boundaries.contains_key(&key) || !ancestry::selected(keys, &key) {
+            continue;
+        }
+        if policy.recovery == MountRecovery::Materialize {
+            dependencies.push(RequiredDependency { key: key.clone(), reason: "materialization needs the saved filesystem boundary; select the collection root".into(), satisfied: false, package: None });
+            continue;
+        }
+        let observed = table
+            .entries
+            .get(&point)
+            .map(|e| identity(&context.config, &point, e, policy.identity_file.as_deref()))
+            .transpose()?;
+        if let Some(expected) = policy.expected.clone().or(observed) {
+            boundaries.insert(
+                key,
+                ExternalMount {
+                    identity: expected,
+                    recovery: policy.recovery,
+                    identity_file: policy.identity_file.clone(),
+                },
+            );
+        } else {
+            dependencies.push(RequiredDependency {
+                key,
+                reason: "configured target mount is disconnected".into(),
+                satisfied: false,
+                package: None,
+            });
+        }
+    }
+    dependencies.extend(
+        verify(context, &boundaries)
+            .err()
+            .map(|e| RequiredDependency {
+                key: "mount_topology".into(),
+                reason: e.to_string(),
+                satisfied: false,
+                package: None,
+            }),
+    );
+    Ok((boundaries, dependencies))
+}
+
+fn verify(context: &Context, boundaries: &BTreeMap<String, ExternalMount>) -> Result<Table> {
+    let config = &context.config;
+    let table = Table::read(&config.root)?;
+    unknown(config, &table, true)?;
+    for (key, mount) in boundaries {
+        let path = config.path_for_key(key)?;
+        let current = table.entries.get(&path);
+        if mount.recovery == MountRecovery::Materialize {
+            ensure!(
+                current.is_none(),
+                "local materialization requires an unmounted target: {key}"
+            );
+        } else {
+            ensure!(
+                current
+                    .map(|c| identity(config, &path, c, mount.identity_file.as_deref()))
+                    .transpose()?
+                    .is_some_and(|i| i.equivalent(&mount.identity)),
+                "required external mount is disconnected or replaced: {key}"
+            );
+        }
+    }
+    Ok(table)
+}
+
+fn identity(
+    config: &Config,
+    path: &Path,
+    entry: &Entry,
+    marker: Option<&str>,
+) -> Result<crate::domain::mounts::MountIdentity> {
+    let mut identity = entry.identity.clone();
+    if let Some(marker) = marker {
+        crate::domain::acquisition::relative(marker)?;
+        identity.volume = format!(
+            "marker:{}",
+            crate::infrastructure::filesystem::hash_file(
+                &mut Root::open(&config.root)?.open_content(&path.join(marker))?,
+                4096
+            )?
+        );
+    }
+    Ok(identity)
+}
+
+pub struct TargetGuard {
+    table: BTreeMap<PathBuf, Entry>,
+    boundaries: BTreeMap<String, ExternalMount>,
+    paths: Vec<PathBuf>,
+}
+
+fn target_table(table: &Table, paths: &[PathBuf]) -> BTreeMap<PathBuf, Entry> {
+    table
+        .entries
+        .iter()
+        .filter(|(point, _)| paths.iter().any(|p| p.starts_with(point)))
+        .map(|(p, e)| (p.clone(), e.clone()))
+        .collect()
+}
+
+pub fn target(context: &Context, plan: &Plan) -> Result<(Root, TargetGuard)> {
+    let table = verify(context, &plan.external_mounts)?;
+    let paths: Vec<_> = plan
+        .changes
+        .iter()
+        .map(|c| &c.key)
+        .chain(plan.guards.iter().map(|g| &g.key))
+        .map(|key| context.config.path_for_key(key))
+        .collect::<Result<_>>()?;
+    let relevant = target_table(&table, &paths);
+    let descriptors: Vec<_> = relevant
+        .iter()
+        .map(|(p, e)| (p.clone(), table.native.then_some(e.id)))
+        .collect();
+    let root = Root::open(&context.config.root)?.bind_boundaries(&descriptors)?;
+    Ok((
+        root,
+        TargetGuard {
+            table: relevant,
+            paths,
+            boundaries: plan.external_mounts.clone(),
+        },
+    ))
+}
+
+pub fn recheck(context: &Context, guard: &TargetGuard) -> Result<()> {
+    let table = verify(context, &guard.boundaries)?;
+    ensure!(
+        guard.table == target_table(&table, &guard.paths),
+        "mount topology changed during apply; later actions were stopped"
+    );
+    Ok(())
+}
