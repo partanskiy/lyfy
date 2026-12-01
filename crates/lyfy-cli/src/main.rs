@@ -62,6 +62,7 @@ fn run() -> Result<u8> {
                 display.observe(event);
             }
         })?;
+        drop(display);
         if let Some(error) = error {
             return Err(error.into());
         }

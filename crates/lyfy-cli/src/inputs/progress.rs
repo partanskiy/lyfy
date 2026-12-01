@@ -7,6 +7,24 @@ use std::{
     time::Duration,
 };
 
+const TICK: Duration = Duration::from_millis(80);
+const SPINNER: &str = "  {spinner:.cyan} {elapsed_precise:.dim}  {wide_msg}";
+const COUNTED: &str =
+    "  {spinner:.cyan} {elapsed_precise:.dim}  {wide_msg}\n  {wide_bar:.cyan/dim}  {pos}/{len}";
+const CAPTURE: &str = "  {spinner:.cyan} {elapsed_precise:.dim}  {wide_msg}  {prefix:.dim}";
+
+fn interactive(mode: &str) -> bool {
+    mode == "auto"
+        && io::stderr().is_terminal()
+        && std::env::var("TERM").is_ok_and(|term| term != "dumb")
+}
+
+fn spinner(template: &str) -> ProgressStyle {
+    ProgressStyle::with_template(template)
+        .unwrap()
+        .tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", " "])
+}
+
 pub struct Lint {
     terminal: Option<MultiProgress>,
     active: Option<ProgressBar>,
@@ -16,9 +34,7 @@ pub struct Lint {
 }
 impl Lint {
     pub fn new(mode: &str) -> Self {
-        let interactive = mode == "auto"
-            && io::stderr().is_terminal()
-            && std::env::var("TERM").is_ok_and(|term| term != "dumb");
+        let interactive = interactive(mode);
         Self {
             terminal: interactive.then(MultiProgress::new),
             active: None,
@@ -32,10 +48,12 @@ impl Lint {
             Observation::CheckStarted(id) => {
                 self.stage = id.name();
                 if let Some(terminal) = &self.terminal {
-                    let bar = terminal.add(ProgressBar::new_spinner());
-                    bar.set_style(spinner());
-                    bar.set_message(self.stage);
-                    bar.enable_steady_tick(Duration::from_millis(100));
+                    let bar = terminal.add(
+                        ProgressBar::new_spinner()
+                            .with_style(spinner(SPINNER))
+                            .with_message(self.stage),
+                    );
+                    bar.enable_steady_tick(TICK);
                     self.active = Some(bar);
                 } else if self.plain {
                     let _ = writeln!(io::stderr().lock(), "lyfy: checking {}...", self.stage);
@@ -46,18 +64,18 @@ impl Lint {
                 status,
                 elapsed,
             } => {
-                let result = if status == CheckStatus::Complete {
-                    "done"
-                } else {
-                    "incomplete"
-                };
-                if let Some(bar) = self.active.take() {
-                    bar.set_style(
-                        ProgressStyle::with_template("  {prefix:>10} {wide_msg}").unwrap(),
-                    );
-                    bar.set_prefix(result);
-                    bar.finish_with_message(format!(
-                        "{} ({:.1}s)",
+                let complete = status == CheckStatus::Complete;
+                let result = if complete { "done" } else { "incomplete" };
+                if let (Some(terminal), Some(bar)) = (&self.terminal, self.active.take()) {
+                    bar.finish_and_clear();
+                    let style = if complete {
+                        console::Style::new().green()
+                    } else {
+                        console::Style::new().yellow()
+                    };
+                    let _ = terminal.println(format!(
+                        "  {}  {} ({:.1}s)",
+                        style.for_stderr().apply_to(format_args!("{result:>10}")),
                         id.name(),
                         elapsed.as_secs_f64()
                     ));
@@ -72,9 +90,13 @@ impl Lint {
             }
             Observation::Progress { completed, total } => {
                 if let Some(bar) = &self.active {
-                    bar.set_style(ProgressStyle::with_template("  {spinner} [{elapsed_precise}] {bar:24.cyan/blue} {pos}/{len} {wide_msg}").unwrap().tick_strings(&["|", "/", "-", "\\"]).progress_chars("=>-"));
-                    bar.set_length(total as u64);
-                    bar.set_position(completed as u64);
+                    if bar.length().is_none() {
+                        bar.set_style(spinner(COUNTED).progress_chars("=>."));
+                    }
+                    bar.update(|state| {
+                        state.set_len(total as u64);
+                        state.set_pos(completed as u64);
+                    });
                 } else if self.plain && (completed % 100 == 0 || completed == total) {
                     let _ = writeln!(
                         io::stderr().lock(),
@@ -119,12 +141,6 @@ impl Drop for Lint {
         self.finish();
     }
 }
-fn spinner() -> ProgressStyle {
-    ProgressStyle::with_template("  {spinner:.cyan} [{elapsed_precise}] {wide_msg}")
-        .unwrap()
-        .tick_strings(&["|", "/", "-", "\\"])
-}
-
 pub struct Save {
     bar: Option<ProgressBar>,
     plain: bool,
@@ -133,14 +149,11 @@ pub struct Save {
 
 impl Save {
     pub fn new(mode: &str) -> Self {
-        let interactive = mode == "auto"
-            && io::stderr().is_terminal()
-            && std::env::var("TERM").is_ok_and(|term| term != "dumb");
+        let interactive = interactive(mode);
         let bar = interactive.then(|| {
-            let bar = ProgressBar::new_spinner();
-            bar.set_style(spinner());
-            bar.enable_steady_tick(Duration::from_millis(100));
-            bar
+            ProgressBar::new_spinner()
+                .with_style(spinner(CAPTURE))
+                .with_prefix("0 entries")
         });
         Self {
             bar,
@@ -153,7 +166,11 @@ impl Save {
         match event {
             Observation::SaveStage(stage) => {
                 if let Some(bar) = &self.bar {
+                    let first_stage = bar.message().is_empty();
                     bar.set_message(stage);
+                    if first_stage {
+                        bar.enable_steady_tick(TICK);
+                    }
                 } else if self.plain {
                     let _ = writeln!(
                         io::stderr().lock(),
@@ -165,7 +182,7 @@ impl Save {
             Observation::SaveProgress { entries } => {
                 self.entries = entries;
                 if let Some(bar) = &self.bar {
-                    bar.set_message(format!("capturing files: {entries} entries"));
+                    bar.set_prefix(format!("{entries} entries"));
                 } else if self.plain && entries % 100 == 0 {
                     let _ = writeln!(io::stderr().lock(), "lyfy: captured {entries} entries");
                 }
