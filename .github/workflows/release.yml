@@ -1,0 +1,75 @@
+name: release
+
+on:
+  push:
+    tags: ['v0.*']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:base-devel
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+      CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - name: Install native Arch build dependencies
+        run: pacman -Syu --noconfirm --needed rust python git pkgconf libarchive github-cli licenses sqlite age curl
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Validate the selected release commit
+        run: |
+          [[ "$RELEASE_TAG" == v* ]]
+          bash scripts/check-version.sh "${RELEASE_TAG#v}"
+          test "${RELEASE_TAG#v}" != 0.0.0
+          package=$(cargo pkgid --locked --offline -p lyfy-cli)
+          test "${package##*#}" = "${RELEASE_TAG#v}"
+          test "$(uname -m)" = x86_64
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git merge-base --is-ancestor HEAD origin/main
+      - uses: Swatinem/rust-cache@v2
+      - name: Validate and build the tagged source
+        run: |
+          python3 scripts/check-architecture.py
+          python3 scripts/test-architecture.py
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+          cargo test --workspace --all-features --locked
+          cargo test -p lyfy --locked
+          bash scripts/check-library-deps.sh
+          cargo build --locked --release -p lyfy-cli --bin lyfy
+          test "$(target/x86_64-unknown-linux-gnu/release/lyfy --version)" = "lyfy ${RELEASE_TAG#v}"
+          python3 scripts/license-notices.py target/THIRD_PARTY_LICENSES.txt
+      - name: Create archive
+        run: |
+          mkdir -p dist
+          tar -czf "dist/lyfy-$RELEASE_TAG-x86_64-unknown-linux-gnu.tar.gz" \
+            -C target/x86_64-unknown-linux-gnu/release lyfy \
+            -C "$GITHUB_WORKSPACE" LICENSE NOTICE DISTRIBUTION.md README.md ARCHITECTURE.md docs \
+            -C "$GITHUB_WORKSPACE/target" THIRD_PARTY_LICENSES.txt
+          bash scripts/archive-source.sh "${RELEASE_TAG#v}" "dist/lyfy-$RELEASE_TAG-source.tar.gz"
+      - name: Create checksums
+        working-directory: dist
+        run: sha256sum *.tar.gz > SHA256SUMS
+      - name: Publish the existing tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${RELEASE_TAG%%+*}
+          release_flags=()
+          if [[ "$version" == *-* ]]; then
+            release_flags+=(--prerelease)
+          fi
+          gh release create "$RELEASE_TAG" dist/* --verify-tag --generate-notes \
+            --title "lyfy $RELEASE_TAG" "${release_flags[@]}"
