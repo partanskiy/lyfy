@@ -168,6 +168,41 @@ the source for those capabilities rather than duplicating its completion status.
 - [ ] Update recovery documentation and declared guarantees only when supported
   by evidence. Keep real deployment inventories and credentials private.
 
+## CLI runtime follow-ups
+
+### Package inspection performance
+
+Lint currently visits packages and their installed files sequentially. Profile
+the release build on a disposable Arch system. Measure database and mtree
+reads, filesystem metadata lookups and SHA-256 separately. Compare elapsed time
+and CPU use with cold and warm caches.
+
+Evaluate bounded workers for independent file comparisons once the pacman
+adapter has copied the required metadata into owned values. Keep libalpm
+handles on their owning thread. Use the process's available logical CPU count
+as an input and measure smaller worker limits for storage-bound workloads.
+Keep the synchronous public API, deterministic findings and serialized progress.
+
+### Privilege policy
+
+Record which actions need additional privileges for each command, preview and
+write mode. Include interactive use, unattended runs, alternate roots and
+recovery environments.
+
+Evaluate starting as the invoking user and delegating only protected reads or
+explicitly authorized system writes to short-lived privileged workers. Keep
+repository access, credentials, package recipe builds, report exports and
+snapshot publication with the invoking user.
+
+Decide how direct root invocation should work after reviewing that matrix.
+Consider an explicit recovery or automation path if ordinary invocations
+require an unprivileged caller. Document the decision before changing the
+accepted privilege contract.
+
+For interrupted writes, verify what a subsequent invocation can recover from
+the transaction journal. Exercise interruptions around system writes, receipt
+publication and snapshot publication on disposable targets.
+
 ## Proposed sequence
 
 Start with visual CLI examples and before/after recordings. Design the browser
