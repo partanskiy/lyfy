@@ -177,3 +177,181 @@ Defaults are the current XDG_CONFIG_HOME, ~/.bashrc, ~/.bash_profile,
 Missing optional paths are skipped.
 .TP
 .B exclude
+Prefixes omitted from capture and reconciliation.
+Defaults include ~/Projects, ~/.cache, ~/.local/state, ~/.ssh, ~/.gnupg, ~/.aws,
+/etc/shadow, /etc/shadow-, /etc/gshadow, /etc/gshadow-, /etc/ssh,
+/etc/ssl/private, /etc/credstore, /etc/credstore.encrypted,
+/etc/pacman.d/gnupg and /etc/machine-id.
+Associated pacnew/pacsave files inherit the active file's exclusion.
+.TP
+.B ownership_roots
+Trees scanned for files not recorded in pacman's local ownership inventory.
+Defaults are /usr/bin, /usr/lib and /usr/share.
+.TP
+.B require_uki
+Require Type #2 UKI boot entries and no Type #1 entries.
+The default is true.
+This is a lyfy policy rather than an Arch Linux requirement.
+.TP
+.B check_packages
+Capture, compare and inspect package state.
+The default is true.
+Classification uses configured sync repositories in the target pacman.conf.
+It is unknown when no target pacman.conf is available.
+.TP
+.B check_system
+Capture required public identity hints and the owning collection's system
+catalog. Default true. Raw account/authentication databases are never file state.
+.TP
+.B system_resources
+Typed user, group, service, generated, application and excluded declarations.
+Default empty. Accepts a complete JSON array or TOML tables.
+Canonical system service names retain persistent links and definition pins.
+Application format sqlite uses consistent native backup/restore; sensitive
+(default true) requires an age-encrypted named backend.
+Generated producer ldconfig supports /etc/ld.so.cache, requires Landlock ABI
+>= 3 and confines output writes. Exclusions have an explicit path and reason.
+.TP
+.B install_identities
+Permit explicitly selected account creation and additive group memberships.
+Default false. Live-root execution requires root. New users have locked
+passwords and no generated home. ID collisions block dependent writes.
+.TP
+.B restore_services
+Permit declared persistent systemd link restoration. Default false.
+Link removals also need prune. Services are never started or stopped.
+Path-only unit-link selection cannot bypass service-resource permissions.
+.TP
+.B regenerate
+Permit the declared closed generated-state producer. Default false.
+Inputs must reproduce the recorded output hash exactly. No shell hooks.
+.TP
+.B install_packages
+Allow supported package restoration during apply with
+.BR \-\-write .
+The default is false.
+Execution requires root and text display. Apply's input-owned elevate policy
+can request a one-shot root executor with verified sources.
+.TP
+.B package_file_policy
+Policy for changed package files, default capture. Concrete overrides include
+changed executables. reject_executables blocks modified non-backup executables.
+Unchanged regular-file payloads with sufficient mtree evidence use pinned
+package references; actual ownership, modes and ACL/xattr remain concrete.
+.TP
+.B package_sources
+Explicit archive, local_recipe or aur_recipe inputs. Default is an empty array.
+Accepts TOML tables or a complete JSON array. Recipe revisions and resolved
+source digests are recorded without evaluating PKGBUILD during save.
+.TP
+.B package_version_policy
+locked (default) requires exact saved artifacts. current permits a full
+repository upgrade; explicit archive and recipe pins remain exact.
+.TP
+.B build_packages
+Permit unprivileged makepkg execution of retained recipes. Default false.
+Missing build requirements must be installed through pacman separately.
+.TP
+.B remove_packages
+Explicit comma-separated names to remove through pacman. Default empty.
+Unselected extra packages are retained. No recursive removal is requested.
+.TP
+.B overwrite
+Permit replacements that conflict with live content or the last applied
+receipt.
+The default is false.
+Review the apply preview before enabling it.
+.TP
+.B prune
+Permit deletion through explicit saved tombstones.
+The default is false.
+Unmentioned archive entries and untracked files are retained. Directory deletion
+is nonrecursive.
+.TP
+.B max_file_bytes
+Maximum regular-file bytes during capture and planning.
+The default is 0, unlimited locally. Content streams with bounded buffers.
+S3 single payloads have a separate 5 GiB limit including encryption overhead.
+.TP
+.B capture_errors
+strict (default) blocks incomplete snapshot publication.
+Explicit skip records diagnostics and returns exit 2. Incomplete snapshots
+cannot be applied. Previously saved unreadable paths are not deletions.
+.TP
+.B disabled_rules
+List of validated rule IDs excluded from inspection; default empty.
+For example, ["arch.orphans"]. Checks with all rules disabled do not run.
+This applies to lint and the inspection used by fmt.
+.TP
+.B fail_on
+Minimum severity that makes a complete inspection fail:
+.BR info , warning " (default), or " error .
+Lower-severity findings remain visible. Incomplete coverage always returns 2.
+.TP
+.B format
+CLI result format: text (default), json, toml, yaml, markdown or sarif.
+Markdown and SARIF are lint-only. Interactive package execution requires text.
+This preference is not passed to the library.
+.TP
+.B output_file
+Optional physical destination for a lint report, independent of root.
+The parent must exist. Files are private (0600), published atomically and never
+replace an existing node. The default is stdout; - explicitly selects stdout.
+Reports from automatically elevated scans are saved by the original caller.
+This preference is not passed to the library.
+.TP
+.B progress
+Lint feedback: auto (default), plain or never.
+Auto uses an updating terminal display when stderr is a terminal and TERM is
+set and not dumb. Otherwise it uses plain stage messages and package counts.
+NO_COLOR disables colors. Never hides scan feedback.
+Progress always uses stderr and never enters report files.
+This preference is not passed to the library.
+.SH PATH RULES
+Current snapshot schema 9 and portable archive schema 7 are the only accepted
+formats. Earlier versions are unsupported.
+.PP
+Scope-list paths must be absolute or start with
+.BR ~/ .
+They are prefixes, not globs.
+The tilde maps to home_dir; absolute target paths are resolved inside root.
+data_dir and state_dir are physical local paths and are not prefixed by root.
+There is no shell or general environment interpolation.
+.PP
+Virtual/runtime/cache trees /proc, /sys, /dev, /run, /tmp, /var/tmp,
+/var/cache and /var/lib/pacman are always excluded from file state.
+The data and state repositories themselves are also excluded.
+Explicit / or ~ scopes include the root/home directory's own metadata.
+Namespace roots can have properties restored but cannot be deleted or replaced
+by a file or symlink.
+.SH EXAMPLE
+.nf
+system = "arch"
+host = "laptop"
+storage_format = "git"
+base_host = "common"
+require_uki = true
+check_packages = true
+install_packages = false
+overwrite = false
+prune = false
+max_file_bytes = 0
+format = "text"
+progress = "auto"
+fail_on = "warning"
+disabled_rules = []
+.fi
+.PP
+Omit include/exclude to retain the defaults and XDG_CONFIG_HOME handling.
+.SH XDG DIRECTORIES
+Relative XDG base-directory values are ignored.
+Unset or empty variables use their standard HOME defaults.
+New application directories use mode 0700 and files use mode 0600.
+Existing XDG parent directories are not chmodded.
+An existing application repository/state directory must already be private
+and owned by the invoking user for mutating operations.
+.SH SEE ALSO
+.BR lyfy (1),
+.BR git (1),
+.BR pacman (8),
+.BR bootctl (1)
