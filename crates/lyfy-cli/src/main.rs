@@ -4,13 +4,14 @@ use anyhow::{Result, ensure};
 use clap::Parser;
 use inputs::{
     cli::{Cli, Command},
-    configuration, presentation, privileges, progress, reporting, save_privileges,
+    configuration, presentation, privileges, progress, reporting, save_privileges, signals,
 };
 use lyfy::Context;
 use std::{io, process::ExitCode};
 
 fn run() -> Result<u8> {
     let cli = Cli::parse();
+    signals::install()?;
     if let Command::Apply {
         execution_source: Some(path),
         write,
@@ -154,6 +155,9 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
+            if let Some(interruption) = error.downcast_ref::<signals::Interrupted>() {
+                return interruption.exit();
+            }
             let label = console::Style::new()
                 .bold()
                 .red()

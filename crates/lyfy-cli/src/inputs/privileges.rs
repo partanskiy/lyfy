@@ -1,4 +1,4 @@
-use super::configuration::Launch;
+use super::{configuration::Launch, signals};
 use anyhow::{Context, Result, ensure};
 use std::{
     env,
@@ -53,10 +53,10 @@ pub fn elevate(launch: &Launch, mode: Elevation) -> Result<Option<lyfy::Outcome>
     let executable = env::current_exe().context("locate lyfy for sudo")?;
     let keys = env::vars_os().map(|(key, _)| key);
     let mut output = tempfile::tempfile().context("create caller-owned scan channel")?;
-    let status = sudo_command(&executable, file.path(), keys)
-        .stdout(output.try_clone()?)
-        .status()
-        .context("cannot launch /usr/bin/sudo; install sudo or run lint as root explicitly")?;
+    let status = signals::wait(
+        sudo_command(&executable, file.path(), keys).stdout(output.try_clone()?),
+        "cannot launch /usr/bin/sudo; install sudo or run lint as root explicitly",
+    )?;
     output.seek(SeekFrom::Start(0))?;
     let code = status
         .code()

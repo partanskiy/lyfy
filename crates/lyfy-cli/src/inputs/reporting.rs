@@ -1,5 +1,5 @@
 //! Report encodings and file ownership are launch concerns, never core services.
-use super::{configuration::Launch, presentation, sarif};
+use super::{configuration::Launch, presentation, sarif, signals};
 use anyhow::{Context, Result, ensure};
 use lyfy::{Report, RuleId, RuleSpec, Severity};
 use serde::Serialize;
@@ -7,6 +7,7 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -72,7 +73,12 @@ pub fn encode(report: &Report, format: &str, color: bool) -> Result<String> {
 // A file is reserved before scanning, and published without replacing any node.
 // Both the temporary inode and the final report belong to the original caller.
 pub struct Destination {
-    pending: Option<(tempfile::NamedTempFile, PathBuf)>,
+    pending: Option<PendingReport>,
+}
+
+struct PendingReport {
+    file: Arc<Mutex<Option<tempfile::NamedTempFile>>>,
+    path: PathBuf,
 }
 impl Destination {
     pub fn prepare(path: Option<&Path>) -> Result<Self> {
@@ -90,10 +96,10 @@ impl Destination {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
-            Some((
-                tempfile::NamedTempFile::new_in(parent).context("create private report file")?,
-                path.to_owned(),
-            ))
+            Some(PendingReport {
+                file: signals::report_file(parent)?,
+                path: path.to_owned(),
+            })
         } else {
             None
         };
@@ -102,7 +108,11 @@ impl Destination {
     pub fn publish(mut self, launch: &Launch, report: &Report) -> Result<()> {
         let color = self.pending.is_none() && presentation::terminal_color(&io::stdout());
         let text = encode(report, &launch.format, color)?;
-        if let Some((mut file, path)) = self.pending.take() {
+        if let Some(PendingReport { file, path }) = self.pending.take() {
+            let mut pending = file.lock().unwrap();
+            let Some(mut file) = pending.take() else {
+                return Ok(());
+            };
             writeln!(file, "{text}")?;
             file.as_file().sync_all()?;
             file.persist_noclobber(&path)

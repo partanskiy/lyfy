@@ -1,6 +1,7 @@
 use super::{
     configuration::Launch,
     privileges::{Elevation, resolved_settings, should_elevate},
+    signals,
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -50,14 +51,15 @@ pub fn capture(launch: &Launch, mode: Elevation) -> Result<Option<tempfile::Name
     settings.flush()?;
     let mut channel = tempfile::NamedTempFile::new()?;
     let executable = env::current_exe().context("locate lyfy for protected capture")?;
-    let status = command(
-        &executable,
-        settings.path(),
-        env::vars_os().map(|(key, _)| key),
-    )
-    .stdout(channel.as_file().try_clone()?)
-    .status()
-    .context("cannot launch sudo for protected capture")?;
+    let status = signals::wait(
+        command(
+            &executable,
+            settings.path(),
+            env::vars_os().map(|(key, _)| key),
+        )
+        .stdout(channel.as_file().try_clone()?),
+        "cannot launch sudo for protected capture",
+    )?;
     ensure!(
         status.success() || (status.code() == Some(2) && launch.config.capture_errors == "skip"),
         "protected capture failed or authentication was refused; no snapshot was published"

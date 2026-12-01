@@ -283,6 +283,11 @@ or pending fmt fixes remain.
 .B 2
 Coverage is incomplete, or an operational, configuration or report export
 error prevented completion.
+.PP
+An invocation interrupted by SIGINT, SIGTERM, SIGHUP or SIGQUIT preserves
+the terminating signal. A shell normally reports 128 plus the signal number,
+such as 130 for Ctrl+C and 143 for SIGTERM.
+Interrupting a scan clears interactive progress and discards its pending report.
 .SH LIMITATIONS
 External tool queries have a 120-second time limit.
 Timeouts remain explicit incomplete checks.
