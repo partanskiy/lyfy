@@ -1,4 +1,4 @@
-use super::presentation;
+use super::{presentation, signals};
 use console::{Style, Term, measure_text_width, truncate_str};
 use std::{
     fmt,
@@ -44,6 +44,14 @@ impl Terminal {
             color: presentation::terminal_color(&io::stderr()),
             closed: false,
         }));
+        let exit_screen = Arc::downgrade(&screen);
+        signals::clear_progress_on_exit(move || {
+            if let Some(screen) = exit_screen.upgrade() {
+                let mut screen = screen.lock().unwrap();
+                screen.closed = true;
+                screen.clear();
+            }
+        });
         let ticker_screen = Arc::clone(&screen);
         let ticker = thread::spawn(move || {
             loop {
@@ -63,6 +71,9 @@ impl Terminal {
 
     pub(super) fn show(&self, stage: &'static str, indicator: Indicator) {
         let mut screen = self.screen.lock().unwrap();
+        if screen.closed {
+            return;
+        }
         let started = screen
             .frame
             .as_ref()

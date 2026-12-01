@@ -1,6 +1,7 @@
 use super::{
     apply_protocol::{self, Bundle},
     privileges::{Elevation, should_elevate},
+    signals,
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -153,15 +154,16 @@ fn invoke(
     file.sync_all()?;
     let executable = env::current_exe().context("locate lyfy for privileged apply")?;
     let mut channel = tempfile::tempfile()?;
-    let status = command(
-        &executable,
-        &settings,
-        write,
-        env::vars_os().map(|(k, _)| k),
-    )
-    .stdout(channel.try_clone()?)
-    .status()
-    .context("cannot launch sudo for selected apply")?;
+    let status = signals::wait(
+        command(
+            &executable,
+            &settings,
+            write,
+            env::vars_os().map(|(k, _)| k),
+        )
+        .stdout(channel.try_clone()?),
+        "cannot launch sudo for selected apply",
+    )?;
     channel.rewind()?;
     apply_protocol::decode(
         channel,

@@ -10,6 +10,7 @@ pub mod progress;
 pub mod reporting;
 pub mod sarif;
 pub mod save_privileges;
+pub mod signals;
 
 #[cfg(test)]
 mod tests;
