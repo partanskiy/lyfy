@@ -155,6 +155,7 @@ pub(super) fn wait(command: &mut Command, launch_error: &'static str) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::process::CommandExt;
 
     #[test]
     fn delegated_termination_is_distinct_from_an_ordinary_error_exit() {
@@ -162,14 +163,20 @@ mod tests {
         let status = wait(Command::new("/usr/bin/sh").args(["-c", "exit 2"]), label).unwrap();
         assert_eq!(status.code(), Some(2));
 
-        for (signal, name) in [
-            (libc::SIGINT, "INT"),
-            (libc::SIGTERM, "TERM"),
-            (libc::SIGHUP, "HUP"),
-            (libc::SIGQUIT, "QUIT"),
-        ] {
-            let script = format!("ulimit -c 0; kill -s {name} $$");
-            let error = wait(Command::new("/usr/bin/sh").args(["-c", &script]), label).unwrap_err();
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+            let mut worker = Command::new("/usr/bin/true");
+            // SAFETY: the child only invokes async-signal-safe functions.
+            unsafe {
+                worker.pre_exec(move || {
+                    let limits = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: 0,
+                    };
+                    libc::setrlimit(libc::RLIMIT_CORE, &limits);
+                    emulate_default_handler(signal)
+                });
+            }
+            let error = wait(&mut worker, label).unwrap_err();
             assert_eq!(error.downcast_ref::<Interrupted>().unwrap().0, signal);
         }
     }
