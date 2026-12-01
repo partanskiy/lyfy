@@ -270,3 +270,275 @@ impl SystemState {
             .filter(|r| r.kind == IdentityKind::Group && groups.contains(&r.id))
         {
             if !result.identities.contains(group) {
+                result.identities.push(group.clone());
+            }
+        }
+        result.identities.sort_by_key(|r| (r.kind, r.id));
+        result.services = self
+            .services
+            .iter()
+            .filter(|u| {
+                config.service_selected(&u.name)
+                    || tree
+                        .keys()
+                        .chain(deleted.iter())
+                        .any(|k| within(k, "system/etc/systemd/system"))
+            })
+            .cloned()
+            .collect();
+        Ok(result)
+    }
+
+    pub fn empty(&self) -> bool {
+        self.identities.is_empty()
+            && self.services.is_empty()
+            && self.requirements.is_empty()
+            && self.source_mounts.is_empty()
+            && self.coverage.is_empty()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let mut identities = BTreeSet::new();
+        let mut names = BTreeSet::new();
+        for account in &self.identities {
+            account.validate()?;
+            if let Some(name) = &account.name {
+                ensure!(
+                    names.insert((account.kind, name)),
+                    "ambiguous system identity name"
+                );
+            }
+            ensure!(
+                identities.insert((account.kind, account.id)),
+                "duplicate system identity"
+            );
+        }
+        let mut units = BTreeSet::new();
+        for unit in &self.services {
+            unit_name(&unit.name)?;
+            ensure!(units.insert(&unit.name), "duplicate system service");
+            if let Some(definition) = &unit.definition {
+                crate::domain::resources::ResourceSubject::Path {
+                    key: definition.key.clone(),
+                }
+                .validate()?;
+                ensure!(
+                    crate::domain::config::is_digest(&definition.sha256),
+                    "invalid service definition hash"
+                );
+                if let Some(package) = &definition.package {
+                    package.validate()?;
+                    ensure!(
+                        package.origin.is_none(),
+                        "unit package pins must use the shared acquisition catalog"
+                    );
+                }
+            }
+            for (key, node) in &unit.links {
+                crate::domain::resources::ResourceSubject::Path { key: key.clone() }.validate()?;
+                ensure!(
+                    key.starts_with("system/etc/systemd/system/")
+                        && matches!(node.content, Content::Symlink { .. }),
+                    "service enablement can contain only system unit symlinks"
+                );
+                ensure!(
+                    std::path::Path::new(key)
+                        .file_name()
+                        .is_some_and(|n| n == unit.name.as_str())
+                        || matches!(&node.content, Content::Symlink { target } if std::path::Path::new(target)
+                        .file_name().is_some_and(|n| n == unit.name.as_str())),
+                    "unit link belongs to another service"
+                );
+                node.validate()?;
+            }
+        }
+        for (key, mount) in &self.source_mounts {
+            crate::domain::resources::ResourceSubject::Path { key: key.clone() }.validate()?;
+            mount.identity.validate()?;
+            if let Some(marker) = &mount.identity_file {
+                crate::domain::acquisition::relative(marker)?;
+            }
+        }
+        for requirement in &self.requirements {
+            match requirement {
+                SystemRequirement::Storage { key, identity } => {
+                    crate::domain::resources::ResourceSubject::Path { key: key.clone() }
+                        .validate()?;
+                    identity.validate()?;
+                }
+                SystemRequirement::Boot {
+                    firmware,
+                    tracked_paths,
+                    manual_steps,
+                } => {
+                    ensure!(
+                        ["efi", "bios", "unknown"].contains(&firmware.as_str()),
+                        "invalid boot firmware kind"
+                    );
+                    ensure!(
+                        !manual_steps.is_empty()
+                            && manual_steps.iter().all(|s| !s.trim().is_empty()),
+                        "boot requirements need explicit preparation steps"
+                    );
+                    for key in tracked_paths {
+                        crate::domain::resources::ResourceSubject::Path { key: key.clone() }
+                            .validate()?;
+                    }
+                }
+            }
+        }
+        for item in &self.coverage {
+            ensure!(
+                !item.key.trim().is_empty() && !item.reason.trim().is_empty(),
+                "coverage entries require an explanation"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn complete_inventory() -> bool {
+    true
+}
+fn is_complete(value: &bool) -> bool {
+    *value
+}
+pub fn within(key: &str, prefix: &str) -> bool {
+    key == prefix
+        || if prefix.ends_with('/') {
+            key.starts_with(prefix)
+        } else {
+            key.starts_with(&format!("{prefix}/"))
+        }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeneratedKind {
+    Ldconfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplicationKind {
+    Sqlite,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SystemResourceRequest {
+    User {
+        name: String,
+    },
+    Group {
+        name: String,
+    },
+    Service {
+        name: String,
+    },
+    Generated {
+        path: String,
+        producer: GeneratedKind,
+    },
+    Application {
+        path: String,
+        format: ApplicationKind,
+        #[serde(default = "sensitive_application")]
+        sensitive: bool,
+    },
+    Excluded {
+        path: String,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum IdentityAction {
+    CreateGroup {
+        name: String,
+        id: u32,
+    },
+    CreateUser {
+        name: String,
+        id: u32,
+        group: u32,
+        home: String,
+        shell: String,
+    },
+    AddGroups {
+        name: String,
+        groups: Vec<String>,
+    },
+}
+
+impl SystemRequirement {
+    pub fn key(&self) -> String {
+        match self {
+            Self::Storage { key, .. } => format!("storage:{key}"),
+            Self::Boot { .. } => "boot".into(),
+        }
+    }
+}
+
+fn sensitive_application() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplicationExport {
+    pub format: ApplicationKind,
+    #[serde(default = "sensitive_application")]
+    pub sensitive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SystemIntent {
+    Identity { observed: IdentityRecord },
+    Service { observed: ServiceRecord },
+}
+
+impl SystemState {
+    pub fn intent(&self) -> BTreeMap<String, SystemIntent> {
+        self.identities
+            .iter()
+            .map(|i| {
+                (
+                    format!(
+                        "{:?}:{}",
+                        i.kind,
+                        i.name
+                            .as_ref()
+                            .map(|n| format!("name:{n}"))
+                            .unwrap_or_else(|| format!("id:{}", i.id))
+                    ),
+                    SystemIntent::Identity {
+                        observed: i.clone(),
+                    },
+                )
+            })
+            .chain(self.services.iter().map(|u| {
+                (
+                    format!("service:{}", u.name),
+                    SystemIntent::Service {
+                        observed: u.clone(),
+                    },
+                )
+            }))
+            .collect()
+    }
+    pub fn set_intent(&mut self, intent: BTreeMap<String, SystemIntent>) {
+        self.identities.clear();
+        self.services.clear();
+        for value in intent.into_values() {
+            match value {
+                SystemIntent::Identity { observed } => self.identities.push(observed),
+                SystemIntent::Service { observed } => self.services.push(observed),
+            }
+        }
+        self.identities.sort_by_key(|r| (r.kind, r.id));
+        self.services.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+}
