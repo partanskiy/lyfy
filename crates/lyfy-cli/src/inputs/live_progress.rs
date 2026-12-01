@@ -125,7 +125,8 @@ impl Screen {
         // Keep the cursor at the start of the transient line. A resize may reflow
         // its tail below that anchor, so erase to the end of the screen next time.
         // Save/restore also protects against wrapping if the width changes mid-write.
-        let _ = write!(io::stderr().lock(), "{CLEAR}\x1b7\x1b[?7l{line}\x1b8");
+        let frame = format!("{CLEAR}\x1b7\x1b[?7l{line}\x1b8");
+        let _ = io::stderr().lock().write_all(frame.as_bytes());
     }
 
     fn clear(&mut self) {
@@ -182,4 +183,37 @@ fn render(
         muted.apply_to(clock),
         muted.apply_to(counter)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_frames_keep_the_counter_on_one_line() {
+        let elapsed = Duration::from_secs(2 * 60 + 4);
+        for width in [24, 31, 45, MAX_WIDTH] {
+            for (indicator, count) in [
+                (Indicator::Entries(1432), "1432 entries"),
+                (
+                    Indicator::Packages {
+                        completed: 186,
+                        total: 1305,
+                    },
+                    "186/1305",
+                ),
+            ] {
+                let line = render(
+                    "libalpm package files and mtree",
+                    indicator,
+                    elapsed,
+                    width,
+                    true,
+                );
+                assert!(measure_text_width(&line) <= width);
+                assert!(!line.contains('\n'));
+                assert!(console::strip_ansi_codes(&line).ends_with(count));
+            }
+        }
+    }
 }

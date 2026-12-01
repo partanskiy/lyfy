@@ -318,6 +318,18 @@ fn capture_count_is_visible_in_a_narrow_terminal() {
     );
     assert!(feedback.contains("capturing"), "{feedback:?}");
     assert!(feedback.contains(" entries"), "{feedback:?}");
+
+    let frames: Vec<_> = feedback
+        .split("\r\x1b[J\x1b7\x1b[?7l")
+        .skip(1)
+        .map(|chunk| chunk.split_once("\x1b8").unwrap().0)
+        .collect();
+    assert!(!frames.is_empty(), "{feedback:?}");
+    for frame in frames {
+        assert!(!frame.contains('\n'));
+        assert!(console::measure_text_width(frame) < 32);
+    }
+    assert!(feedback.ends_with("\r\x1b[J"), "{feedback:?}");
 }
 
 #[test]
