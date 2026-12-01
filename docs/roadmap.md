@@ -185,14 +185,22 @@ Keep the synchronous public API, deterministic findings and serialized progress.
 
 ### Privilege policy
 
+Interactive lint of the running system requests sudo before inspection.
+The privileged process re-enters the regular lint command with resolved
+configuration and returns a complete report. Save has a capture-only path
+that returns an archive, and apply has a private execution bundle.
+
 Record which actions need additional privileges for each command, preview and
 write mode. Include interactive use, unattended runs, alternate roots and
 recovery environments.
 
 Evaluate starting as the invoking user and delegating only protected reads or
-explicitly authorized system writes to short-lived privileged workers. Keep
-repository access, credentials, package recipe builds, report exports and
-snapshot publication with the invoking user.
+explicitly authorized system writes to short-lived privileged workers. Define
+private entry points with typed, validated requests scoped to each operation.
+For lint, evaluate computing the report in the caller from the protected
+observations returned by the worker. Keep repository access, credentials,
+package recipe builds, report exports and snapshot publication with the
+invoking user.
 
 Decide how direct root invocation should work after reviewing that matrix.
 Consider an explicit recovery or automation path if ordinary invocations
