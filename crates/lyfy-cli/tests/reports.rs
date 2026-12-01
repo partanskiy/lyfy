@@ -206,9 +206,16 @@ fn incompatible_export_settings_are_rejected_before_mutation() {
     assert!(!f.data.exists());
 }
 
-fn terminal_feedback(
+#[derive(Clone, Copy)]
+enum TerminalStream {
+    Stdout,
+    Stderr,
+}
+
+fn terminal_capture(
     command: &mut std::process::Command,
     columns: u16,
+    stream: TerminalStream,
 ) -> (std::process::Output, String) {
     use std::{
         fs::File,
@@ -238,29 +245,40 @@ fn terminal_feedback(
     );
     // SAFETY: openpty returned distinct owned descriptors.
     let mut master = unsafe { File::from_raw_fd(master) };
-    let output = command
-        .stderr(Stdio::from(unsafe { OwnedFd::from_raw_fd(slave) }))
-        .output()
-        .unwrap();
-    command.stderr(Stdio::null());
-    let mut feedback = String::new();
-    match master.read_to_string(&mut feedback) {
-        Ok(_) => (),
-        Err(error) => assert_eq!(error.raw_os_error(), Some(libc::EIO)),
-    }
-    (output, feedback)
+    let slave = Stdio::from(unsafe { OwnedFd::from_raw_fd(slave) });
+    let redirect = |command: &mut std::process::Command, destination| match stream {
+        TerminalStream::Stdout => {
+            command.stdout(destination);
+        }
+        TerminalStream::Stderr => {
+            command.stderr(destination);
+        }
+    };
+    redirect(command, slave);
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        match master.read_to_string(&mut text) {
+            Ok(_) => (),
+            Err(error) => assert_eq!(error.raw_os_error(), Some(libc::EIO)),
+        }
+        text
+    });
+    let output = command.output().unwrap();
+    redirect(command, Stdio::null());
+    (output, reader.join().unwrap())
 }
 
 #[test]
 fn terminal_progress_keeps_completed_checks_and_json_separate() {
     for term in ["xterm-256color", "dumb"] {
         let f = Fixture::new();
-        let (output, feedback) = terminal_feedback(
+        let (output, feedback) = terminal_capture(
             f.command()
                 .env("TERM", term)
                 .env("NO_COLOR", "1")
                 .args(["lint", "--elevate=never"]),
             80,
+            TerminalStream::Stderr,
         );
         assert!(output.status.success());
         assert_eq!(
@@ -286,11 +304,12 @@ fn terminal_progress_keeps_completed_checks_and_json_separate() {
 #[test]
 fn capture_count_is_visible_in_a_narrow_terminal() {
     let f = Fixture::new();
-    let (output, feedback) = terminal_feedback(
+    let (output, feedback) = terminal_capture(
         f.command()
             .env("TERM", "xterm-256color")
             .args(["save", "--dry_run", "--elevate=never"]),
         32,
+        TerminalStream::Stderr,
     );
     assert!(output.status.success());
     assert_eq!(
@@ -299,6 +318,50 @@ fn capture_count_is_visible_in_a_narrow_terminal() {
     );
     assert!(feedback.contains("capturing"), "{feedback:?}");
     assert!(feedback.contains(" entries"), "{feedback:?}");
+}
+
+#[test]
+fn terminal_result_styles_respect_format_and_no_color() {
+    let f = Fixture::new();
+    f.ok(&["save", "--progress", "never"]);
+    f.write("etc/example.conf", "changed\n");
+    f.write("etc/example.conf.pacnew", "changed\n");
+
+    for (operation, anchor) in [
+        ("lint", "lyfy lint"),
+        ("save", "lyfy save"),
+        ("fmt", "plan"),
+        ("apply", "changes"),
+    ] {
+        let command = |format| {
+            let mut command = f.command();
+            command.env("TERM", "xterm-256color").args([
+                operation,
+                "--format",
+                format,
+                "--progress",
+                "never",
+            ]);
+            if operation == "save" {
+                command.arg("--dry_run");
+            }
+            command
+        };
+        let (colored, styled) = terminal_capture(&mut command("text"), 80, TerminalStream::Stdout);
+        let (plain, text) = terminal_capture(
+            command("text").env("NO_COLOR", "1"),
+            80,
+            TerminalStream::Stdout,
+        );
+        let (structured, json) = terminal_capture(&mut command("json"), 80, TerminalStream::Stdout);
+        assert_eq!(colored.status, plain.status, "{operation}");
+        assert_eq!(colored.status, structured.status, "{operation}");
+        assert!(styled.contains('\u{1b}'), "{operation}");
+        assert!(!text.contains('\u{1b}'), "{operation}");
+        assert!(text.contains(anchor), "{operation}");
+        assert!(!json.contains('\u{1b}'), "{operation}");
+        serde_json::from_str::<Value>(&json).unwrap();
+    }
 }
 
 #[test]
